@@ -1,5 +1,7 @@
 # AI DJ Auto-Cue (VirtualDJ & Serato)
 
+<img width="738" height="625" alt="image" src="https://github.com/user-attachments/assets/ead89491-4743-4c33-bf10-156b95952c9f" />
+
 Automatically analyzes your music using AI music structure detection and places color-coded, beatgrid-aligned DJ cue points:
 - **Trim** (White)
 - **Intro** (Green)
