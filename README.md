@@ -16,6 +16,9 @@ Automatically analyzes your music using AI music structure detection and places 
 ## Snapshot of Virtual DJ
 <img width="904" height="520" alt="image" src="https://github.com/user-attachments/assets/040f4803-2443-43ae-a2d0-6ffd97390077" />
 
+## Snapshot of Serato Pro
+<img width="1907" height="392" alt="image" src="https://github.com/user-attachments/assets/795b26d3-90bc-4b41-bdf8-16a64a88ba71" />
+
 ## Features
 - **VirtualDJ Support:** Writes cue points and labels directly into `database.xml` (automatically creates a `.bak` backup first) and snaps cues to your 4-beat bar grid.
 - **Serato DJ Pro Support:** Embeds `Serato Markers_` and `Serato Markers2` tags directly into `.mp3`, `.flac`, and `.aiff` files.
