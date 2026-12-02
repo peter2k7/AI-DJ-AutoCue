@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
@@ -15,9 +16,15 @@ import numpy as np
 import torch
 import torchaudio
 import allin1_infer
+from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, GEOB, ID3NoHeaderError
 from mutagen.flac import FLAC
 from mutagen.aiff import AIFF
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
@@ -76,7 +83,6 @@ def refine_labels(segments):
             continue
         cues.append((seg.start, label, color))
     return cues
-
 def build_serato_markers_v1(cues):
     slots = bytearray()
     for idx in range(14):
@@ -130,6 +136,7 @@ def write_serato_cues(filepath, cues):
         a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers_", data=v1))
         a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=v2))
         a.save()
+
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
 
 def load_hf_token():
@@ -156,6 +163,22 @@ def save_hf_token(token):
     except Exception:
         pass
 
+def get_audio_duration_sec(filepath, vdj_entry=None):
+    if vdj_entry is not None:
+        infos = vdj_entry[1].find("Infos")
+        if infos is not None and infos.get("SongLength"):
+            try:
+                return float(infos.get("SongLength"))
+            except ValueError:
+                pass
+    try:
+        audio = MutagenFile(filepath)
+        if audio is not None and getattr(audio, "info", None) is not None:
+            return float(audio.info.length)
+    except Exception:
+        pass
+    return 0.0
+
 def get_db_path(target):
     drv = os.path.splitdrive(os.path.abspath(target))[0]
     ddb = os.path.join(drv + "\\", "VirtualDJ", "database.xml")
@@ -181,7 +204,6 @@ def inject_xml(xml_text, raw_fp, pois):
         )
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
-
 class AutoCueApp:
     def __init__(self, root):
         self.root = root
@@ -299,6 +321,7 @@ class AutoCueApp:
                     lookup[os.path.normcase(os.path.abspath(fp))] = (rp, s)
 
         self.root.after(0, lambda: self.prog.config(maximum=max(1, len(files)), value=0))
+        batch_start = time.perf_counter()
 
         for i, fp in enumerate(files, 1):
             if self.stop_event.is_set():
@@ -312,6 +335,13 @@ class AutoCueApp:
                     self.root.after(0, lambda v=i: self.prog.config(value=v))
                     continue
 
+            dur_sec = get_audio_duration_sec(fp, ent)
+            if dur_sec > 15 * 60:
+                self.log(f"[{i}/{len(files)}] Skipping (> 15 min mix/file): {os.path.basename(fp)}")
+                self.root.after(0, lambda v=i: self.prog.config(value=v))
+                continue
+
+            song_start = time.perf_counter()
             self.log(f"[{i}/{len(files)}] Analyzing: {os.path.basename(fp)}...")
             try:
                 cues = refine_labels(allin1_infer.analyze(fp).segments)
@@ -330,16 +360,18 @@ class AutoCueApp:
                         with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
                             f.write(xml_text)
                         self.log(f"  -> VDJ DB saved: {[p[1] for p in pois]}")
+                elapsed = time.perf_counter() - song_start
+                self.log(f"  -> Completed in {elapsed:.1f}s")
             except Exception as e:
                 self.log(f"  -> Error: {e}")
             self.root.after(0, lambda v=i: self.prog.config(value=v))
 
         if not self.stop_event.is_set():
-            self.log("Done!")
+            total_elapsed = time.perf_counter() - batch_start
+            self.log(f"Done! Total time: {total_elapsed:.1f}s")
         self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled")))
 
 if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
-
