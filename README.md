@@ -13,6 +13,7 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Post** (Light Pink)
 - **Outro** (Cyan)
 
+## Snapshot of Virtual DJ
 <img width="904" height="520" alt="image" src="https://github.com/user-attachments/assets/040f4803-2443-43ae-a2d0-6ffd97390077" />
 
 ## Features
