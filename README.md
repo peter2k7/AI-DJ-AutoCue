@@ -36,4 +36,4 @@ Automatically analyzes your music using AI music structure detection and places 
 1. **Close VirtualDJ** before scanning if you have the **VirtualDJ (`database.xml`)** checkbox enabled (so VirtualDJ doesn't overwrite the database on exit).
 2. Make sure your tracks have already been scanned/analyzed in VirtualDJ at least once so a beatgrid exists.
 3. Click **Folder** (or **File**) to pick your music, optionally paste a free [Hugging Face Read Token](https://huggingface.co) and click **Save Token**, and click **Start AI Cue Scan**.
-4. Reopen VirtualDJ (or load your tracks in Serato DJ Pro) to see your cues!
+4. Reopen VirtualDJ (or load your tracks in Serato DJ Pro) to see your cues! *NOTE: Set getCueFromTags in Options of VDJ to 'Always' 
