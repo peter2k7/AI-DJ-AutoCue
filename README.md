@@ -13,6 +13,8 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Post** (Light Pink)
 - **Outro** (Cyan)
 
+<img width="904" height="520" alt="image" src="https://github.com/user-attachments/assets/040f4803-2443-43ae-a2d0-6ffd97390077" />
+
 ## Features
 - **VirtualDJ Support:** Writes cue points and labels directly into `database.xml` (automatically creates a `.bak` backup first) and snaps cues to your 4-beat bar grid.
 - **Serato DJ Pro Support:** Embeds `Serato Markers_` and `Serato Markers2` tags directly into `.mp3`, `.flac`, and `.aiff` files.
