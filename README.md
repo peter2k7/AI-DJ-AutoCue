@@ -72,6 +72,7 @@ Automatically analyzes your music using AI music structure detection and places 
    - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder.
   
 ## Acknowledgements
-I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code
+I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code. 
+Please visit their links to review their licensing terms.
 
 Would love feedback from anyone who tests it on their library—especially on how the Buildup / Drop detection feels across different genres!
