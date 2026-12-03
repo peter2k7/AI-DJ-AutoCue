@@ -30,16 +30,22 @@ if sys.stderr is None:
 
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
-        bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe")
+        bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
         if os.path.exists(bundled):
             return bundled
-    ff = glob.glob(
-        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffmpeg.exe"),
-        recursive=True,
-    )
-    return ff[0] if ff else "ffmpeg"
+    if os.name == "nt":
+        ff = glob.glob(
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffmpeg.exe"),
+            recursive=True,
+        )
+        if ff:
+            return ff[0]
+    else:
+        for mac_path in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if os.path.exists(mac_path):
+                return mac_path
+    return "ffmpeg"
 
-FFMPEG_BIN = find_ffmpeg()
 
 def _ffmpeg_load(uri, *args, **kwargs):
     sr = 44100
@@ -259,9 +265,22 @@ def get_audio_meta(filepath, vdj_entry=None):
     return meta
 
 def get_db_path(target):
-    drv = os.path.splitdrive(os.path.abspath(target))[0]
-    ddb = os.path.join(drv + "\\", "VirtualDJ", "database.xml")
-    return ddb if (drv and os.path.exists(ddb)) else os.path.expanduser(r"~\Documents\VirtualDJ\database.xml")
+    abs_target = os.path.abspath(target)
+    if os.name == "nt":
+        drv = os.path.splitdrive(abs_target)[0]
+        ddb = os.path.join(drv + "\\", "VirtualDJ", "database.xml")
+        if drv and os.path.exists(ddb):
+            return ddb
+        return os.path.expanduser(r"~\Documents\VirtualDJ\database.xml")
+    else:
+        # Check external macOS drives (/Volumes/<DriveName>/VirtualDJ/database.xml)
+        parts = abs_target.split(os.sep)
+        if len(parts) > 2 and parts[1] == "Volumes":
+            vol_db = os.path.join(os.sep, "Volumes", parts[2], "VirtualDJ", "database.xml")
+            if os.path.exists(vol_db):
+                return vol_db
+        return os.path.expanduser("~/Library/Application Support/VirtualDJ/database.xml")
+
 
 def snap_grid(pos, song_elem):
     scan = song_elem.find("Scan")
@@ -466,7 +485,7 @@ class AutoCueApp:
             for s in ET.fromstring(xml_text).findall("Song"):
                 rp = s.get("FilePath")
                 if rp:
-                    fp = drv + rp if rp.startswith("\\") else rp
+                    fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
                     lookup[os.path.normcase(os.path.abspath(fp))] = (rp, s)
 
         self.root.after(0, lambda: self.prog.config(maximum=max(1, len(files)), value=0))
