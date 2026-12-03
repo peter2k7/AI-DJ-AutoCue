@@ -24,6 +24,9 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Serato DJ Pro Support:** Embeds `Serato Markers_` and `Serato Markers2` tags directly into `.mp3`, `.flac`, and `.aiff` files.
 - **Desktop GUI:** Simple dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
+## Added Rekordbox support and you can customize colors and labels
+<img width="1131" height="601" alt="image" src="https://github.com/user-attachments/assets/4c30fda0-842e-4876-9211-0444ba332201" />
+
 ## Requirements
 - **Windows 10 / 11 (64-bit)**
 - **Python 3.10 – 3.13 (64-bit)** ([Download from python.org](https://python.org) — check **"Add Python to PATH"** during setup)
