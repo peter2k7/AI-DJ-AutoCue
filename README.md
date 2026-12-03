@@ -69,4 +69,9 @@ Automatically analyzes your music using AI music structure detection and places 
 5. **Importing into DJ Software:**
    - **VirtualDJ:** Reopen VirtualDJ to see your color-coded hotcues on the waveform.  *NOTE: Set getCueFromTags in Options of VDJ to 'Always' 
    - **Serato DJ Pro:** Click **Rescan ID3 Tags** in the Files panel (or load tracks onto a deck).
-   - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder. 
+   - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder.
+  
+## Acknowledgements
+I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code
+
+Would love feedback from anyone who tests it on their library—especially on how the Buildup / Drop detection feels across different genres!
