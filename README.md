@@ -12,6 +12,7 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Chorus** (Pink)
 - **Post** (Light Pink)
 - **Outro** (Cyan)
+- or customize colors and labels see Rekordbox support snapshot below
 
 ## Snapshot of Virtual DJ
 <img width="904" height="520" alt="image" src="https://github.com/user-attachments/assets/040f4803-2443-43ae-a2d0-6ffd97390077" />
@@ -19,27 +20,53 @@ Automatically analyzes your music using AI music structure detection and places 
 ## Snapshot of Serato Pro
 <img width="1907" height="392" alt="image" src="https://github.com/user-attachments/assets/795b26d3-90bc-4b41-bdf8-16a64a88ba71" />
 
-## Features
-- **VirtualDJ Support:** Writes cue points and labels directly into `database.xml` (automatically creates a `.bak` backup first) and snaps cues to your 4-beat bar grid.
-- **Serato DJ Pro Support:** Embeds `Serato Markers_` and `Serato Markers2` tags directly into `.mp3`, `.flac`, and `.aiff` files.
-- **Desktop GUI:** Simple dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
-
-## Added Rekordbox support and you can customize colors and labels
+## Rekordbox support and you can customize colors and labels
 <img width="1131" height="601" alt="image" src="https://github.com/user-attachments/assets/4c30fda0-842e-4876-9211-0444ba332201" />
 
-## Requirements
-- **Windows 10 / 11 (64-bit)**
-- **Python 3.10 – 3.13 (64-bit)** ([Download from python.org](https://python.org) — check **"Add Python to PATH"** during setup)
-- *(Optional)* NVIDIA GPU with CUDA for ~3-second track analysis (also works on CPU)
+## Features
+- **VirtualDJ Support:** Writes cue points and labels directly into `database.xml` (automatically creates a `.bak` backup first) and snaps cues to your 4-beat bar grid.
+- **Serato DJ Pro Support:** Embeds `Serato Markers2` tags with full cue names and RGB colors directly into `.mp3`, `.flac`, and `.aiff` files.
+- **rekordbox XML Export:** Generates an `ai_autocue_rekordbox.xml` (`DJ_PLAYLISTS`) file ready to import into rekordbox 5, 6, or 7 with hotcues, RGB colors, and BPM grids.
+- **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
+- **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
+- **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
-## Quick Installation
-1. Click the green **Code** button at the top of this page and select **Download ZIP** (or clone the repo).
+---
+
+## Requirements
+- **Windows 10 / 11 (64-bit)** or **macOS (Apple Silicon M1–M4 & Intel)**
+- **Python 3.10 – 3.13** ([Download from python.org](https://python.org) — on Windows, check **"Add Python to PATH"** during setup)
+- *(Optional)* NVIDIA GPU (Windows CUDA) or Apple Silicon GPU (macOS MPS) for fast ~3-second track analysis (also runs on CPU)
+
+---
+
+## Quick Installation (Windows)
+1. Click the green **Code** button at the top of this page and select **Download ZIP** (or download the latest release from **Releases**).
 2. Extract the ZIP folder anywhere on your PC.
-3. Double-click **`install.bat`** and wait for dependencies (FFmpeg, PyTorch, `all-in-one-infer`, `mutagen`) to finish installing.
-4. Double-click **`run.bat`** to open the **AI DJ Auto-Cue** app!
+3. Double-click **`install.bat`** and wait for FFmpeg, PyTorch (auto-detects NVIDIA GPUs), `all-in-one-infer`, and `mutagen` to finish installing.
+4. Double-click **`run.bat`** anytime to launch **AI DJ Auto-Cue**!
+
+---
+
+## Quick Installation (macOS — Apple Silicon & Intel)
+1. Click **Code -> Download ZIP** (or download from **Releases**) and extract the folder.
+2. Open **Terminal**, type `cd ` (with a space), drag the extracted folder into the Terminal window, and press **Enter**.
+3. Run the installer once:
+   ```bash
+   chmod +x install.sh run.command && ./install.sh
+   ```
+   *(If Homebrew is installed, `install.sh` automatically checks/installs FFmpeg; otherwise install FFmpeg first via `brew install ffmpeg`.)*
+4. Double-click **`run.command`** in Finder anytime to launch **AI DJ Auto-Cue**!
+   *(Tip: If macOS Gatekeeper warns on first double-click, right-click `run.command` -> **Open** once).*
+
+---
 
 ## How to Use
-1. **Close VirtualDJ** before scanning if you have the **VirtualDJ (`database.xml`)** checkbox enabled (so VirtualDJ doesn't overwrite the database on exit).
-2. Make sure your tracks have already been scanned/analyzed in VirtualDJ at least once so a beatgrid exists.
-3. Click **Folder** (or **File**) to pick your music, optionally paste a free [Hugging Face Read Token](https://huggingface.co) and click **Save Token**, and click **Start AI Cue Scan**.
-4. Reopen VirtualDJ (or load your tracks in Serato DJ Pro) to see your cues! *NOTE: Set getCueFromTags in Options of VDJ to 'Always' 
+1. **VirtualDJ Users:** Close VirtualDJ completely before scanning so it doesn't overwrite `database.xml` on exit, and ensure tracks have been scanned in VirtualDJ at least once so a beatgrid exists.
+2. Click **Folder** (scans all nested subfolders automatically) or **File** to select your music.
+3. *(Optional)* Click **Customize Cues** to edit cue names/colors, or paste a free [Hugging Face Read Token](https://huggingface.co) and click **Save Token**.
+4. Select your target DJ software (**VirtualDJ**, **Serato DJ Pro**, and/or **rekordbox**) and click **Start AI Cue Scan**.
+5. **Importing into DJ Software:**
+   - **VirtualDJ:** Reopen VirtualDJ to see your color-coded hotcues on the waveform.  *NOTE: Set getCueFromTags in Options of VDJ to 'Always' 
+   - **Serato DJ Pro:** Click **Rescan ID3 Tags** in the Files panel (or load tracks onto a deck).
+   - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder. 
