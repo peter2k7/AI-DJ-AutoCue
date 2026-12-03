@@ -83,36 +83,26 @@ def refine_labels(segments):
             continue
         cues.append((seg.start, label, color))
     return cues
-def build_serato_markers_v1(cues):
-    slots = bytearray()
-    for idx in range(14):
-        if idx < min(len(cues), 5):
-            ms = max(0, int(round(cues[idx][0] * 1000)))
-            hc = cues[idx][2]
-            r, g, b = int(hc[1:3], 16), int(hc[3:5], 16), int(hc[5:7], 16)
-            slots += struct.pack(
-                ">B3sB3s6sBBBB", 0, ms.to_bytes(3, "big"), 0x7F,
-                b"\x7F\x7F\x7F", b"\x00" * 6, 0, r, g, b
-            ) + b"\x01\x00"
-        else:
-            slots += b"\x7F" * 8 + b"\x00" * 12
-    return b"\x02\x05" + struct.pack(">I", 14) + bytes(slots) + b"\x00\xFF\xFF\xFF"
-
 def build_serato_markers2(cues):
+    """Build Serato Markers2 GEOB payload with all 8 cues, RGB colors, and UTF-8 names."""
     entries = bytearray(b"\x01\x01")
     for idx, (pos_sec, name, hc) in enumerate(cues[:8]):
         ms = max(0, int(round(pos_sec * 1000)))
         r, g, b = int(hc[1:3], 16), int(hc[3:5], 16), int(hc[5:7], 16)
         nb = name.encode("utf-8") + b"\x00"
-        payload = struct.pack(">BBIBBBBHH", 0, idx, ms, 0, r, g, b, 0, 0) + nb
+        # Exact 13-byte Serato CUE header: 0x00, idx, pos_ms(4), 0x00, R, G, B, 0x0000(2)
+        payload = struct.pack(">BBIBBBBH", 0x00, idx, ms, 0x00, r, g, b, 0x0000) + nb
         entries += b"CUE\x00" + struct.pack(">I", len(payload)) + payload
-    entries += b"COLOR\x00" + struct.pack(">I", 4) + b"\x00\xFF\xFF\xFF\x00"
+
+    entries += b"COLOR\x00" + struct.pack(">I", 4) + b"\x00\xFF\xFF\xFF"
     b64 = base64.b64encode(bytes(entries))
-    return b"\x01\x01" + b"\n".join(b64[i:i + 72] for i in range(0, len(b64), 72))
+    wrapped = b"\n".join(b64[i:i + 72] for i in range(0, len(b64), 72)) + b"\n"
+    return b"\x01\x01" + wrapped
+
 
 def write_serato_cues(filepath, cues):
     ext = os.path.splitext(filepath)[1].lower()
-    v1, v2 = build_serato_markers_v1(cues), build_serato_markers2(cues)
+    v2 = build_serato_markers2(cues)
     if ext == ".mp3":
         try:
             tags = ID3(filepath)
@@ -120,7 +110,6 @@ def write_serato_cues(filepath, cues):
             tags = ID3()
         tags.delall("GEOB:Serato Markers_")
         tags.delall("GEOB:Serato Markers2")
-        tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers_", data=v1))
         tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=v2))
         tags.save(filepath, v2_version=3)
     elif ext == ".flac":
@@ -133,7 +122,6 @@ def write_serato_cues(filepath, cues):
             a.add_tags()
         a.tags.delall("GEOB:Serato Markers_")
         a.tags.delall("GEOB:Serato Markers2")
-        a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers_", data=v1))
         a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=v2))
         a.save()
 
