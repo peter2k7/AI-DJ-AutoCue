@@ -45,7 +45,7 @@ def find_ffmpeg():
             if os.path.exists(mac_path):
                 return mac_path
     return "ffmpeg"
-
+FFMPEG_BIN = find_ffmpeg()
 
 def _ffmpeg_load(uri, *args, **kwargs):
     sr = 44100
