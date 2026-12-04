@@ -126,7 +126,8 @@ def save_config(cfg):
     except Exception:
         pass
 
-def refine_labels(segments, cue_styles):
+def refine_labels(segments, cue_styles, profile="strict"):
+    min_dur = {"strict": 8.0, "balanced": 4.0, "fast": 0.0}.get(profile, 4.0)
     raw_to_key = {
         "start": "trim", "intro": "intro", "verse": "verse",
         "bridge": "break", "break": "break", "chorus": "chorus",
@@ -135,13 +136,18 @@ def refine_labels(segments, cue_styles):
     cues = []
     for i, seg in enumerate(segments):
         raw = seg.label
+        seg_len = seg.end - seg.start
         prev_raw = segments[i - 1].label if i > 0 else None
         next_raw = segments[i + 1].label if i + 1 < len(segments) else None
+
         if raw == "end":
             continue
-        elif raw in ("bridge", "break") and next_raw in ("chorus", "inst"):
+        if raw != "start" and seg_len < min_dur:
+            continue
+
+        if raw in ("bridge", "break") and next_raw in ("chorus", "inst"):
             key = "buildup"
-        elif raw == "inst" and prev_raw == "chorus" and (seg.end - seg.start) <= 16.0:
+        elif raw == "inst" and prev_raw == "chorus" and seg_len <= 16.0:
             key = "post"
         else:
             key = raw_to_key.get(raw)
@@ -155,6 +161,7 @@ def refine_labels(segments, cue_styles):
             continue
         cues.append((seg.start, label, color))
     return cues
+
 
 def build_serato_markers2(cues):
     entries = bytearray(b"\x01\x01")
@@ -198,7 +205,7 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.3.0" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.3.2" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
@@ -381,7 +388,6 @@ class CueEditorDialog(tk.Toplevel):
         save_config(self.cfg)
         self.on_saved()
         self.destroy()
-
 class AutoCueApp:
     def __init__(self, root):
         self.root = root
@@ -431,8 +437,12 @@ class AutoCueApp:
         cf.pack(fill="x", pady=(2, 6))
         ttk.Label(cf, text="Confidence profile:").pack(side="left", padx=(0, 6))
         self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "strict"))
-        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "all"], state="readonly", width=12)
+        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast"], state="readonly", width=12)
         conf_cb.pack(side="left")
+
+        ttk.Label(cf, text="Max length (min, 0 = off):").pack(side="left", padx=(16, 6))
+        self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 10)))
+        ttk.Entry(cf, textvariable=self.max_min_var, width=6).pack(side="left")
 
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
@@ -522,9 +532,15 @@ class AutoCueApp:
         if not t or not os.path.exists(t):
             messagebox.showerror("Error", "Select a valid file or folder first.")
             return
+        try:
+            max_m = max(0.0, float(self.max_min_var.get().strip() or 0))
+        except ValueError:
+            max_m = 15.0
+            self.max_min_var.set("15")
         self.cfg["hf_token"] = self.hf_var.get().strip()
         self.cfg["confidence"] = self.conf_var.get()
         self.cfg["color_mode"] = self.color_mode_var.get()
+        self.cfg["max_minutes"] = max_m
         save_config(self.cfg)
         self.stop_event.clear()
         self.sbtn.config(state="disabled")
@@ -560,6 +576,8 @@ class AutoCueApp:
                     fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
                     lookup[os.path.normcase(os.path.abspath(fp))] = (rp, s)
 
+        max_min = float(self.cfg.get("max_minutes", 15))
+        max_sec = max_min * 60.0
         queue = []
         skipped_cues, skipped_long = 0, 0
         for fp in all_files:
@@ -569,13 +587,13 @@ class AutoCueApp:
                     skipped_cues += 1
                     continue
             meta = get_audio_meta(fp, ent)
-            if meta["duration"] > 15 * 60:
+            if max_sec > 0 and meta["duration"] > max_sec:
                 skipped_long += 1
                 continue
             queue.append((fp, ent, meta))
 
         if skipped_cues or skipped_long:
-            self.log(f"Pre-filtered {len(all_files)} files -> {len(queue)} to scan ({skipped_cues} already cued, {skipped_long} >15 min)")
+            self.log(f"Pre-filtered {len(all_files)} files -> {len(queue)} to scan ({skipped_cues} already cued, {skipped_long} >{max_min:g} min)")
 
         total = len(queue)
         self.root.after(0, lambda: self.prog.config(maximum=max(1, total), value=0))
@@ -609,6 +627,7 @@ class AutoCueApp:
                 break
 
             vdj_dirty = False
+            use_slot_colors = (self.color_mode_var.get() == "slot")
             for (fp, ent, meta), res in zip(chunk, results):
                 processed += 1
                 if isinstance(res, Exception):
@@ -619,7 +638,6 @@ class AutoCueApp:
                 if not cues:
                     continue
 
-                use_slot_colors = (self.color_mode_var.get() == "slot")
                 snapped_cues = [
                     (
                         p if (ent is None or n == self.cfg["cues"]["trim"][0]) else snap_grid(p, ent[1]),
@@ -628,7 +646,6 @@ class AutoCueApp:
                     )
                     for idx, (p, n, c) in enumerate(cues[:8])
                 ]
-
 
                 if self.ser_var.get() and fp.lower().endswith((".mp3", ".flac", ".aif", ".aiff")):
                     try:
