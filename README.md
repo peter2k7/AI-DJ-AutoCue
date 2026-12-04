@@ -41,6 +41,15 @@ Please visit their links to review their licensing terms.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
 - **Confidence Profiles:** Choose `fast`, `balanced`, or `strict` confidence behavior to control how aggressively verse/chorus corrections are applied.
 - **Cue Color Modes:** Choose consistent **section colors** (all Labeled cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
+- Manually select length of songs to be skipped or turn off by typing 0
+- Pre-Filters songs to be skipped based on selected length of song.  Default is 10 min
+- Added Cuda detection and recommends batch size to use for scanning folders/files.  User can also increase at their own risk.
+- Smart VRAM / Hardware Auto-Detection Table
+- - NVIDIA CUDA GPU (torch.cuda.get_device_properties(0).total_memory):
+  - • ≥ 15 GB VRAM (e.g., RTX 3090 / 4080 / 4090 / A4000+): recommends 4
+  - • ≥ 9.5 GB VRAM (e.g., RTX 3060 12GB / 3080 10GB / 4070 12GB): recommends 2
+  - • < 9.5 GB VRAM (e.g., RTX 3070 Laptop 8GB / 3060 6GB / 4060 8GB): recommends 1 (avoids shared system RAM swapping!)
+  - • Apple Silicon (mps) or CPU: recommends 1 (or 2 if unified RAM ≥ 24 GB on Apple Silicon).
 - **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
 - **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
