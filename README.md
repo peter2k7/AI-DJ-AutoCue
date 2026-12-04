@@ -28,6 +28,8 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Serato DJ Pro Support:** Embeds `Serato Markers2` tags with full cue names and RGB colors directly into `.mp3`, `.flac`, and `.aiff` files.
 - **rekordbox XML Export:** Generates an `ai_autocue_rekordbox.xml` (`DJ_PLAYLISTS`) file ready to import into rekordbox 5, 6, or 7 with hotcues, RGB colors, and BPM grids.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
+- **Confidence Profiles:** Choose `fast`, `balanced`, or `strict` confidence behavior to control how aggressively verse/chorus corrections are applied.
+- **Cue Color Modes:** Choose consistent **section colors** (all Chorus cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
 - **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
 - **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
