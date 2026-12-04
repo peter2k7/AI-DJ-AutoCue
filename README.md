@@ -16,6 +16,11 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Outro** (Cyan)
 - or customize colors and labels see Rekordbox support snapshot below
 
+## Acknowledgements
+I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code. 
+Please visit their links to review their licensing terms.
+
+
 ## Snapshot of Virtual DJ
 <img width="826" height="283" alt="image" src="https://github.com/user-attachments/assets/1dc51102-9c04-4602-a9d0-6abfce7adbfc" />
 
@@ -73,12 +78,8 @@ Automatically analyzes your music using AI music structure detection and places 
 3. *(Optional)* Click **Customize Cues** to edit cue names/colors, or paste a free [Hugging Face Read Token](https://huggingface.co) and click **Save Token**.
 4. Select your target DJ software (**VirtualDJ**, **Serato DJ Pro**, and/or **rekordbox**) and click **Start AI Cue Scan**.
 5. **Importing into DJ Software:**
-   - **VirtualDJ:** Reopen VirtualDJ to see your color-coded hotcues on the waveform.  *NOTE: Set getCueFromTags in Options of VDJ to 'Always' 
+   - **VirtualDJ:** Reopen VirtualDJ to see your color-coded hotcues on the waveform.  *NOTE: Set getCueFromTags in Options of VDJ to 'Always'
    - **Serato DJ Pro:** Click **Rescan ID3 Tags** in the Files panel (or load tracks onto a deck).
    - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder.
-  
-## Acknowledgements
-I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code. 
-Please visit their links to review their licensing terms.
-
+ 
 Would love feedback from anyone who tests it on their library—especially on how the Buildup / Drop detection feels across different genres!
