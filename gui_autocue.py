@@ -30,20 +30,26 @@ if sys.stderr is None:
 
 def get_compute_device():
     if torch.cuda.is_available():
-        name = torch.cuda.get_device_name(0)
-        return "cuda", f"NVIDIA CUDA GPU ({name})"
+        props = torch.cuda.get_device_properties(0)
+        name = props.name
+        vram_gb = props.total_memory / (1024 ** 3)
+        if vram_gb >= 15.0:
+            rec_batch = 4
+        elif vram_gb >= 9.5:
+            rec_batch = 2
+        else:
+            rec_batch = 1
+        return "cuda", f"NVIDIA CUDA GPU ({name}, {vram_gb:.1f} GB VRAM)", rec_batch
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps", "Apple Silicon GPU (MPS)"
+        return "mps", "Apple Silicon GPU (MPS)", 1
     threads = os.cpu_count() or 4
     try:
         torch.set_num_threads(threads)
     except Exception:
         pass
-    return "cpu", f"CPU ({threads} threads)"
+    return "cpu", f"CPU ({threads} threads)", 1
 
-COMPUTE_DEVICE, COMPUTE_LABEL = get_compute_device()
-BATCH_SIZE = 4 if COMPUTE_DEVICE == "cpu" else 8
-
+COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH = get_compute_device()
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
         bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
@@ -78,6 +84,7 @@ def _ffmpeg_load(uri, *args, **kwargs):
     return torch.from_numpy(audio), sr
 
 torchaudio.load = _ffmpeg_load
+
 DEFAULT_CUE_STYLES = {
     "trim":    ["Trim",    "#FFFFFF"],
     "intro":   ["Intro",   "#00FF66"],
@@ -91,7 +98,6 @@ DEFAULT_CUE_STYLES = {
 }
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
-
 def load_config():
     cfg = {"hf_token": os.environ.get("HF_TOKEN", ""), "cues": {}}
     if os.path.exists(CONFIG_PATH):
@@ -99,6 +105,9 @@ def load_config():
             data = json.load(open(CONFIG_PATH, "r", encoding="utf-8"))
             cfg["hf_token"] = data.get("hf_token", cfg["hf_token"]).strip()
             cfg["cues"] = data.get("cues", {})
+            for opt_key in ("confidence", "color_mode", "max_minutes", "batch_size"):
+                if opt_key in data:
+                    cfg[opt_key] = data[opt_key]
         except Exception:
             pass
     merged_cues = {}
@@ -161,8 +170,6 @@ def refine_labels(segments, cue_styles, profile="strict"):
             continue
         cues.append((seg.start, label, color))
     return cues
-
-
 def build_serato_markers2(cues):
     entries = bytearray(b"\x01\x01")
     for idx, (pos_sec, name, hc) in enumerate(cues[:8]):
@@ -201,6 +208,7 @@ def write_serato_cues(filepath, cues):
         a.tags.delall("GEOB:Serato Markers2")
         a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=v2))
         a.save()
+
 def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -250,7 +258,6 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     ])
     with open(xml_out_path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(lines))
-
 def get_audio_meta(filepath, vdj_entry=None):
     meta = {"duration": 0.0, "bpm": 0.0, "grid_anchor": None, "title": "", "artist": ""}
     if vdj_entry is not None:
@@ -324,11 +331,11 @@ def inject_xml(xml_text, raw_fp, pois):
         )
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
+
 PAD_SLOT_COLORS = [
     "#FFFFFF", "#00FF66", "#FFAA00", "#00FF66",
     "#FFAA00", "#FF8800", "#FFAA00", "#00BFFF",
 ]
-
 class CueEditorDialog(tk.Toplevel):
     def __init__(self, parent, cfg, on_saved):
         super().__init__(parent)
@@ -392,7 +399,7 @@ class AutoCueApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AI DJ Auto-Cue (VirtualDJ, Serato & rekordbox)")
-        self.root.geometry("670x610")
+        self.root.geometry("690x610")
         self.root.configure(bg="#18181b")
         self.stop_event = threading.Event()
         self.cfg = load_config()
@@ -416,7 +423,7 @@ class AutoCueApp:
         main = ttk.Frame(root, padding=16)
         main.pack(fill="both", expand=True)
         ttk.Label(main, text="AI DJ Auto-Cue Generator", style="H.TLabel").pack(anchor="w")
-        ttk.Label(main, text=f"Turbo Batch ({COMPUTE_LABEL}) — VirtualDJ, Serato & rekordbox").pack(anchor="w", pady=(0, 10))
+        ttk.Label(main, text=f"{COMPUTE_LABEL} — VirtualDJ, Serato & rekordbox").pack(anchor="w", pady=(0, 10))
 
         pf = ttk.Frame(main)
         pf.pack(fill="x", pady=4)
@@ -435,14 +442,18 @@ class AutoCueApp:
 
         cf = ttk.Frame(main)
         cf.pack(fill="x", pady=(2, 6))
-        ttk.Label(cf, text="Confidence profile:").pack(side="left", padx=(0, 6))
+        ttk.Label(cf, text="Confidence:").pack(side="left", padx=(0, 5))
         self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "strict"))
-        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast"], state="readonly", width=12)
+        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast"], state="readonly", width=10)
         conf_cb.pack(side="left")
 
-        ttk.Label(cf, text="Max length (min, 0 = off):").pack(side="left", padx=(16, 6))
-        self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 10)))
-        ttk.Entry(cf, textvariable=self.max_min_var, width=6).pack(side="left")
+        ttk.Label(cf, text="Max min (0=off):").pack(side="left", padx=(12, 5))
+        self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 15)))
+        ttk.Entry(cf, textvariable=self.max_min_var, width=5).pack(side="left")
+
+        ttk.Label(cf, text=f"Batch size (rec {RECOMMENDED_BATCH}):").pack(side="left", padx=(12, 5))
+        self.batch_var = tk.StringVar(value=str(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
+        ttk.Entry(cf, textvariable=self.batch_var, width=4).pack(side="left")
 
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
@@ -525,7 +536,7 @@ class AutoCueApp:
     def request_stop(self):
         self.stop_event.set()
         self.xbtn.config(state="disabled")
-        self.log(f"Stop requested — finishing active mini-batch (up to {BATCH_SIZE} tracks), then stopping...")
+        self.log(f"Stop requested — finishing active batch (up to {self.batch_var.get()} track(s)), then stopping...")
 
     def start(self):
         t = self.path_var.get().strip()
@@ -537,10 +548,16 @@ class AutoCueApp:
         except ValueError:
             max_m = 15.0
             self.max_min_var.set("15")
+        try:
+            b_size = max(1, min(32, int(self.batch_var.get().strip() or RECOMMENDED_BATCH)))
+        except ValueError:
+            b_size = RECOMMENDED_BATCH
+        self.batch_var.set(str(b_size))
         self.cfg["hf_token"] = self.hf_var.get().strip()
         self.cfg["confidence"] = self.conf_var.get()
         self.cfg["color_mode"] = self.color_mode_var.get()
         self.cfg["max_minutes"] = max_m
+        self.cfg["batch_size"] = b_size
         save_config(self.cfg)
         self.stop_event.clear()
         self.sbtn.config(state="disabled")
@@ -555,7 +572,8 @@ class AutoCueApp:
             return allin1_infer.analyze(paths, device=COMPUTE_DEVICE)
 
     def worker(self, target):
-        self.log(f"Hardware: {COMPUTE_LABEL} | Batch size: {BATCH_SIZE}")
+        batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
+        self.log(f"Hardware: {COMPUTE_LABEL} | Batch size: {batch_size} (recommended: {RECOMMENDED_BATCH})")
         exts = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a")
         all_files = [target] if os.path.isfile(target) else [
             os.path.join(r, f) for r, _, fs in os.walk(target) for f in fs if f.lower().endswith(exts)
@@ -600,15 +618,15 @@ class AutoCueApp:
         batch_start = time.perf_counter()
         processed = 0
 
-        for start_idx in range(0, total, BATCH_SIZE):
+        for start_idx in range(0, total, batch_size):
             if self.stop_event.is_set():
                 self.log("Stopped by user.")
                 break
 
-            chunk = queue[start_idx:start_idx + BATCH_SIZE]
+            chunk = queue[start_idx:start_idx + batch_size]
             chunk_paths = [item[0] for item in chunk]
             chunk_t0 = time.perf_counter()
-            self.log(f"[{start_idx + 1}-{start_idx + len(chunk)}/{total}] Batch analyzing {len(chunk)} track(s)...")
+            self.log(f"[{start_idx + 1}-{start_idx + len(chunk)}/{total}] Analyzing {len(chunk)} track(s)...")
 
             try:
                 results = self._run_batch_inference(chunk_paths)
@@ -634,7 +652,7 @@ class AutoCueApp:
                     self.log(f"  -> Error ({os.path.basename(fp)}): {res}")
                     continue
 
-                cues = refine_labels(res.segments, self.cfg["cues"])
+                cues = refine_labels(res.segments, self.cfg["cues"], self.conf_var.get())
                 if not cues:
                     continue
 
@@ -677,7 +695,7 @@ class AutoCueApp:
 
             chunk_elapsed = time.perf_counter() - chunk_t0
             per_track = chunk_elapsed / max(1, len(chunk))
-            self.log(f"  Batch finished in {chunk_elapsed:.1f}s ({per_track:.1f}s/track)")
+            self.log(f"  Completed in {chunk_elapsed:.1f}s ({per_track:.1f}s/track)")
             self.root.after(0, lambda v=processed: self.prog.config(value=v))
 
         if self.rbx_var.get() and rbx_tracks:
