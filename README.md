@@ -1,6 +1,8 @@
 # AI DJ Auto-Cue (VirtualDJ & Serato)
 
-<img width="738" height="625" alt="image" src="https://github.com/user-attachments/assets/ead89491-4743-4c33-bf10-156b95952c9f" />
+<img width="652" height="632" alt="4dWLYLS0fp" src="https://github.com/user-attachments/assets/62b29aa0-8dc4-4711-baa1-228654cd303e" /> <img width="652" height="632" alt="image" src="https://github.com/user-attachments/assets/a5a0d2bd-a791-47e7-bbb6-e981ad0746ed" />
+
+
 
 Automatically analyzes your music using AI music structure detection and places color-coded, beatgrid-aligned DJ cue points:
 - **Trim** (White)
@@ -29,7 +31,7 @@ Automatically analyzes your music using AI music structure detection and places 
 - **rekordbox XML Export:** Generates an `ai_autocue_rekordbox.xml` (`DJ_PLAYLISTS`) file ready to import into rekordbox 5, 6, or 7 with hotcues, RGB colors, and BPM grids.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
 - **Confidence Profiles:** Choose `fast`, `balanced`, or `strict` confidence behavior to control how aggressively verse/chorus corrections are applied.
-- **Cue Color Modes:** Choose consistent **section colors** (all Chorus cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
+- **Cue Color Modes:** Choose consistent **section colors** (all Labeled cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
 - **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
 - **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
