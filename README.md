@@ -17,10 +17,12 @@ Automatically analyzes your music using AI music structure detection and places 
 - or customize colors and labels see Rekordbox support snapshot below
 
 ## Snapshot of Virtual DJ
-<img width="904" height="520" alt="image" src="https://github.com/user-attachments/assets/040f4803-2443-43ae-a2d0-6ffd97390077" />
+<img width="826" height="283" alt="image" src="https://github.com/user-attachments/assets/1dc51102-9c04-4602-a9d0-6abfce7adbfc" />
+
 
 ## Snapshot of Serato Pro
-<img width="1907" height="392" alt="image" src="https://github.com/user-attachments/assets/795b26d3-90bc-4b41-bdf8-16a64a88ba71" />
+<img width="1020" height="224" alt="image" src="https://github.com/user-attachments/assets/dd74385f-d060-46f7-844d-8a8136fb5b5c" />
+
 
 ## Rekordbox support and you can customize colors and labels
 <img width="1131" height="601" alt="image" src="https://github.com/user-attachments/assets/4c30fda0-842e-4876-9211-0444ba332201" />
