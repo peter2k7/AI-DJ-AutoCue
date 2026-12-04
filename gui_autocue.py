@@ -28,6 +28,22 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+def get_compute_device():
+    if torch.cuda.is_available():
+        name = torch.cuda.get_device_name(0)
+        return "cuda", f"NVIDIA CUDA GPU ({name})"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps", "Apple Silicon GPU (MPS)"
+    threads = os.cpu_count() or 4
+    try:
+        torch.set_num_threads(threads)
+    except Exception:
+        pass
+    return "cpu", f"CPU ({threads} threads)"
+
+COMPUTE_DEVICE, COMPUTE_LABEL = get_compute_device()
+BATCH_SIZE = 4 if COMPUTE_DEVICE == "cpu" else 8
+
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
         bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
@@ -45,6 +61,7 @@ def find_ffmpeg():
             if os.path.exists(mac_path):
                 return mac_path
     return "ffmpeg"
+
 FFMPEG_BIN = find_ffmpeg()
 
 def _ffmpeg_load(uri, *args, **kwargs):
@@ -72,56 +89,16 @@ DEFAULT_CUE_STYLES = {
     "post":    ["Post",    "#FF88CC"],
     "outro":   ["Outro",   "#00FFFF"],
 }
-PAD_CUE_COLORS = (
-    "#E11D48", "#F59E0B", "#2563EB", "#EAB308",
-    "#16A34A", "#DB2777", "#0891B2", "#7C3AED",
-)
-CONFIDENCE_PROFILES = {
-    "fast": {
-        "min_duration_sec": 6.0,
-        "min_model_prob": 0.30,
-        "min_model_margin": 0.04,
-        "min_blend_margin": 0.08,
-        "w_model": 0.50,
-        "w_repetition": 0.30,
-        "w_energy": 0.20,
-    },
-    "balanced": {
-        "min_duration_sec": 8.0,
-        "min_model_prob": 0.35,
-        "min_model_margin": 0.06,
-        "min_blend_margin": 0.12,
-        "w_model": 0.55,
-        "w_repetition": 0.25,
-        "w_energy": 0.20,
-    },
-    "strict": {
-        "min_duration_sec": 10.0,
-        "min_model_prob": 0.42,
-        "min_model_margin": 0.09,
-        "min_blend_margin": 0.16,
-        "w_model": 0.65,
-        "w_repetition": 0.20,
-        "w_energy": 0.15,
-    },
-}
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
 
 def load_config():
-    cfg = {
-        "hf_token": os.environ.get("HF_TOKEN", ""),
-        "cues": {},
-        "confidence_profile": "balanced",
-        "cue_color_mode": "section",
-    }
+    cfg = {"hf_token": os.environ.get("HF_TOKEN", ""), "cues": {}}
     if os.path.exists(CONFIG_PATH):
         try:
             data = json.load(open(CONFIG_PATH, "r", encoding="utf-8"))
             cfg["hf_token"] = data.get("hf_token", cfg["hf_token"]).strip()
             cfg["cues"] = data.get("cues", {})
-            cfg["confidence_profile"] = str(data.get("confidence_profile", cfg["confidence_profile"])).strip().lower()
-            cfg["cue_color_mode"] = str(data.get("cue_color_mode", cfg["cue_color_mode"])).strip().lower()
         except Exception:
             pass
     merged_cues = {}
@@ -132,10 +109,6 @@ def load_config():
         else:
             merged_cues[key] = [def_name, def_col]
     cfg["cues"] = merged_cues
-    if cfg["confidence_profile"] not in CONFIDENCE_PROFILES:
-        cfg["confidence_profile"] = "balanced"
-    if cfg["cue_color_mode"] not in ("section", "slot"):
-        cfg["cue_color_mode"] = "section"
     if cfg["hf_token"]:
         os.environ["HF_TOKEN"] = cfg["hf_token"]
     return cfg
@@ -152,246 +125,6 @@ def save_config(cfg):
             subprocess.Popen(["setx", "HF_TOKEN", tok], startupinfo=si)
     except Exception:
         pass
-
-def normalize_scores(values):
-    values = np.asarray(values, dtype=np.float32)
-    if len(values) == 0:
-        return values
-    low = float(values.min())
-    high = float(values.max())
-    if high - low < 1e-8:
-        return np.ones_like(values, dtype=np.float32) * 0.5
-    return (values - low) / (high - low)
-
-
-def flatten_embeddings(embeddings, frame_count):
-    if embeddings is None:
-        return None
-    embeddings = np.asarray(embeddings)
-    if embeddings.size == 0:
-        return None
-
-    time_axis = None
-    for axis, size in enumerate(embeddings.shape):
-        if size == frame_count:
-            time_axis = axis
-            break
-
-    if time_axis is None:
-        return None
-
-    embeddings = np.moveaxis(embeddings, time_axis, 0)
-    if embeddings.ndim == 1:
-        return embeddings.reshape(-1, 1).astype(np.float32, copy=False)
-    flattened = embeddings.reshape(embeddings.shape[0], -1)
-    return flattened.astype(np.float32, copy=False)
-
-
-def get_segment_embedding_similarity(segments, embeddings, fps):
-    if embeddings is None or len(segments) == 0:
-        return np.ones(len(segments), dtype=np.float32) * 0.5
-
-    vectors = []
-    for seg in segments:
-        start_frame = max(0, int(round(seg.start * fps)))
-        end_frame = min(len(embeddings), int(round(seg.end * fps)))
-        if end_frame <= start_frame:
-            start_frame = min(start_frame, max(0, len(embeddings) - 1))
-            end_frame = min(len(embeddings), start_frame + 1)
-        vector = embeddings[start_frame:end_frame].mean(axis=0)
-        norm = float(np.linalg.norm(vector))
-        vectors.append(vector / norm if norm > 1e-8 else vector)
-
-    similarities = []
-    for i, vector in enumerate(vectors):
-        if len(vectors) < 2:
-            similarities.append(0.5)
-            continue
-        others = [j for j in range(len(vectors)) if j != i]
-        scores = [float(np.dot(vector, vectors[j])) for j in others]
-        similarities.append(max(scores))
-
-    return normalize_scores(similarities)
-
-
-def get_segment_rms_energy(filepath, segments):
-    try:
-        audio, sr = torchaudio.load(filepath)
-        if audio.ndim == 2:
-            mono = audio.mean(dim=0).cpu().numpy()
-        else:
-            mono = audio.cpu().numpy()
-    except Exception:
-        return np.ones(len(segments), dtype=np.float32) * 0.5
-
-    mono = np.asarray(mono, dtype=np.float32).reshape(-1)
-    if len(mono) == 0:
-        return np.ones(len(segments), dtype=np.float32) * 0.5
-
-    rms_values = []
-    window = max(1, int(sr * 0.5))
-    for seg in segments:
-        start = max(0, int(round(seg.start * sr)))
-        end = min(len(mono), int(round(seg.end * sr)))
-        if end <= start:
-            rms_values.append(0.0)
-            continue
-        samples = mono[start:end]
-        if len(samples) >= window:
-            usable = len(samples) - (len(samples) % window)
-            blocks = samples[:usable].reshape(-1, window)
-            rms = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
-        else:
-            rms = np.asarray([np.sqrt(np.mean(samples * samples) + 1e-12)])
-        rms_values.append(float(np.mean(rms)))
-
-    return normalize_scores(rms_values)
-
-
-def correct_verse_chorus_labels(segments, analysis_result, filepath, profile="balanced"):
-    candidates = [seg for seg in segments if seg.label in ("verse", "chorus")]
-    if not candidates:
-        return segments
-
-    activations = getattr(analysis_result, "activations", None) or {}
-    label_activation = activations.get("label")
-    fps = getattr(analysis_result, "activation_fps", None)
-    embeddings = getattr(analysis_result, "embeddings", None)
-
-    labels = getattr(allin1_infer, "HARMONIX_LABELS", (
-        "start", "end", "intro", "outro", "break", "bridge",
-        "inst", "solo", "verse", "chorus",
-    ))
-
-    label_matrix = None
-    if isinstance(label_activation, np.ndarray):
-        label_matrix = np.asarray(label_activation, dtype=np.float32)
-        if label_matrix.ndim == 2:
-            if label_matrix.shape[0] == len(labels):
-                pass
-            elif label_matrix.shape[1] == len(labels):
-                label_matrix = label_matrix.T
-            else:
-                label_matrix = None
-
-    if fps is None:
-        fps = 100.0
-
-    if label_matrix is not None and label_matrix.ndim == 2:
-        embedding_frame_count = label_matrix.shape[1]
-    else:
-        track_end = max((seg.end for seg in segments), default=0.0)
-        embedding_frame_count = int(round(track_end * fps))
-
-    flattened_embeddings = flatten_embeddings(
-        embeddings,
-        embedding_frame_count,
-    )
-    repetition = get_segment_embedding_similarity(segments, flattened_embeddings, fps)
-    energy = get_segment_rms_energy(filepath, segments)
-
-    verse_index = labels.index("verse")
-    chorus_index = labels.index("chorus")
-    corrected = list(segments)
-    profile_key = profile if profile in CONFIDENCE_PROFILES else "balanced"
-    settings = CONFIDENCE_PROFILES[profile_key]
-
-    for i, seg in enumerate(segments):
-        if seg.label not in ("verse", "chorus"):
-            continue
-        duration = seg.end - seg.start
-        if duration < settings["min_duration_sec"]:
-            continue
-
-        if label_matrix is not None:
-            start_frame = max(0, int(round(seg.start * fps)))
-            end_frame = min(label_matrix.shape[1], int(round(seg.end * fps)))
-            if end_frame > start_frame:
-                model_verse = float(label_matrix[verse_index, start_frame:end_frame].mean())
-                model_chorus = float(label_matrix[chorus_index, start_frame:end_frame].mean())
-            else:
-                model_verse = 0.5
-                model_chorus = 0.5
-        else:
-            model_verse = 0.5
-            model_chorus = 0.5
-
-        if max(model_verse, model_chorus) < settings["min_model_prob"]:
-            continue
-
-        model_margin = abs(model_chorus - model_verse)
-        if model_margin < settings["min_model_margin"]:
-            continue
-
-        w_model = settings["w_model"]
-        w_rep = settings["w_repetition"]
-        w_energy = settings["w_energy"]
-        verse_score = w_model * model_verse + w_rep * (1.0 - repetition[i]) + w_energy * (1.0 - energy[i])
-        chorus_score = w_model * model_chorus + w_rep * repetition[i] + w_energy * energy[i]
-
-        if abs(chorus_score - verse_score) < settings["min_blend_margin"]:
-            continue
-        seg.label = "chorus" if chorus_score > verse_score else "verse"
-
-    return corrected
-
-
-def dedupe_cues_by_position(cues, tolerance_sec=0.05):
-    if not cues:
-        return cues
-
-    priority = {
-        "Intro": 9,
-        "Verse": 8,
-        "Chorus": 8,
-        "Buildup": 7,
-        "Drop": 7,
-        "Break": 6,
-        "Post": 5,
-        "Outro": 4,
-        "Trim": 1,
-    }
-
-    out = []
-    for pos, name, color in sorted(cues, key=lambda x: x[0]):
-        if not out:
-            out.append((pos, name, color))
-            continue
-
-        prev_pos, prev_name, prev_color = out[-1]
-        if abs(pos - prev_pos) <= tolerance_sec:
-            keep_new = priority.get(name, 0) >= priority.get(prev_name, 0)
-            if keep_new:
-                out[-1] = (pos, name, color)
-            continue
-
-        out.append((pos, name, color))
-
-    return out
-
-
-def harmonize_cue_colors_by_label(cues):
-    if not cues:
-        return cues
-
-    canonical_color = {}
-    out = []
-    for pos, name, color in cues:
-        key = str(name).strip().casefold()
-        if key and key not in canonical_color:
-            canonical_color[key] = color
-        out.append((pos, name, canonical_color.get(key, color)))
-    return out
-
-
-def apply_cue_color_mode(cues, mode):
-    if mode == "slot":
-        return [
-            (pos, name, PAD_CUE_COLORS[i % len(PAD_CUE_COLORS)])
-            for i, (pos, name, _color) in enumerate(cues)
-        ]
-    return harmonize_cue_colors_by_label(cues)
-
 
 def refine_labels(segments, cue_styles):
     raw_to_key = {
@@ -421,13 +154,6 @@ def refine_labels(segments, cue_styles):
         if cues and cues[-1][1] == label and key != "trim":
             continue
         cues.append((seg.start, label, color))
-
-    if len(cues) >= 2:
-        first_pos, first_label, _ = cues[0]
-        second_pos, second_label, _ = cues[1]
-        if first_label == cue_styles["trim"][0] and second_label == cue_styles["intro"][0] and (second_pos - first_pos) <= 8.0:
-            cues = cues[1:]
-
     return cues
 
 def build_serato_markers2(cues):
@@ -472,7 +198,7 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.1.0" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.3.0" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
@@ -564,14 +290,12 @@ def get_db_path(target):
             return ddb
         return os.path.expanduser(r"~\Documents\VirtualDJ\database.xml")
     else:
-        # Check external macOS drives (/Volumes/<DriveName>/VirtualDJ/database.xml)
         parts = abs_target.split(os.sep)
         if len(parts) > 2 and parts[1] == "Volumes":
             vol_db = os.path.join(os.sep, "Volumes", parts[2], "VirtualDJ", "database.xml")
             if os.path.exists(vol_db):
                 return vol_db
         return os.path.expanduser("~/Library/Application Support/VirtualDJ/database.xml")
-
 
 def snap_grid(pos, song_elem):
     scan = song_elem.find("Scan")
@@ -582,47 +306,21 @@ def snap_grid(pos, song_elem):
     anc = float(gp.get("Pos"))
     return max(0.0, anc + round((pos - anc) / bar) * bar)
 
-def vdj_color_value(color):
-    if isinstance(color, str):
-        hc = color.strip()
-        if hc.startswith("#") and len(hc) == 7:
-            r = int(hc[1:3], 16)
-            g = int(hc[3:5], 16)
-            b = int(hc[5:7], 16)
-            return str((255 << 24) | (r << 16) | (g << 8) | b)
-        if hc.isdigit():
-            return hc
-    return str(color)
-
-
-def song_has_aisec_loops(song_elem):
-    for poi in song_elem.findall("Poi"):
-        if poi.get("Type") == "loop" and (poi.get("Name") or "").startswith("[AISEC]"):
-            return True
-    return False
-
-
-def remove_aisec_loops(xml_text, raw_fp):
-    esc = raw_fp.replace("&", "&amp;").replace('"', "&quot;").replace("'", "&apos;")
-    pat = re.compile(rf'(<Song\b[^>]*\bFilePath="{re.escape(esc)}"[^>]*>)(.*?)(</Song>)', re.DOTALL)
-    def repl(m):
-        body = re.sub(r'\s*<Poi\b[^>]*\bType="loop"[^>]*\bName="\[AISEC\][^"]*"[^>]*/>\s*', "\n  ", m.group(2))
-        return f"{m.group(1)}{body.rstrip()}\n {m.group(3)}"
-    return pat.subn(repl, xml_text, count=1)
-
-
 def inject_xml(xml_text, raw_fp, pois):
     esc = raw_fp.replace("&", "&amp;").replace('"', "&quot;").replace("'", "&apos;")
     pat = re.compile(rf'(<Song\b[^>]*\bFilePath="{re.escape(esc)}"[^>]*>)(.*?)(</Song>)', re.DOTALL)
     def repl(m):
         body = re.sub(r'\s*<Poi\b[^>]*\bType="cue"[^>]*/>\s*', "\n  ", m.group(2))
-        body = re.sub(r'\s*<Poi\b[^>]*\bType="loop"[^>]*\bName="\[AISEC\][^"]*"[^>]*/>\s*', "\n  ", body)
         lines = "\n".join(
-            f'  <Poi Name="{xml_escape(n)}" Pos="{p:.3f}" Type="cue" Num="{i}" Color="{vdj_color_value(c)}" />'
+            f'  <Poi Name="{n}" Pos="{p:.3f}" Type="cue" Num="{i}" Color="{c}" />'
             for i, (p, n, c) in enumerate(pois, 1)
         )
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
+PAD_SLOT_COLORS = [
+    "#FFFFFF", "#00FF66", "#FFAA00", "#00FF66",
+    "#FFAA00", "#FF8800", "#FFAA00", "#00BFFF",
+]
 
 class CueEditorDialog(tk.Toplevel):
     def __init__(self, parent, cfg, on_saved):
@@ -683,11 +381,12 @@ class CueEditorDialog(tk.Toplevel):
         save_config(self.cfg)
         self.on_saved()
         self.destroy()
+
 class AutoCueApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AI DJ Auto-Cue (VirtualDJ, Serato & rekordbox)")
-        self.root.geometry("650x600")
+        self.root.geometry("670x610")
         self.root.configure(bg="#18181b")
         self.stop_event = threading.Event()
         self.cfg = load_config()
@@ -698,6 +397,7 @@ class AutoCueApp:
         st.configure("TLabel", background="#18181b", foreground="#f4f4f5", font=("Segoe UI", 10))
         st.configure("H.TLabel", font=("Segoe UI", 14, "bold"), foreground="#38bdf8")
         st.configure("TCheckbutton", background="#18181b", foreground="#f4f4f5", font=("Segoe UI", 10))
+        st.configure("TRadiobutton", background="#18181b", foreground="#f4f4f5", font=("Segoe UI", 10))
         st.configure(
             "Horizontal.TProgressbar",
             troughcolor="#27272a",
@@ -710,7 +410,7 @@ class AutoCueApp:
         main = ttk.Frame(root, padding=16)
         main.pack(fill="both", expand=True)
         ttk.Label(main, text="AI DJ Auto-Cue Generator", style="H.TLabel").pack(anchor="w")
-        ttk.Label(main, text="Customizable AI cue points for VirtualDJ, Serato DJ Pro & rekordbox").pack(anchor="w", pady=(0, 10))
+        ttk.Label(main, text=f"Turbo Batch ({COMPUTE_LABEL}) — VirtualDJ, Serato & rekordbox").pack(anchor="w", pady=(0, 10))
 
         pf = ttk.Frame(main)
         pf.pack(fill="x", pady=4)
@@ -727,45 +427,37 @@ class AutoCueApp:
         ttk.Button(hf, text="Save Token", command=self.on_save_token).pack(side="left", padx=(0, 4))
         ttk.Button(hf, text="Customize Cues", command=self.open_cue_editor).pack(side="left")
 
-        pfm = ttk.Frame(main)
-        pfm.pack(fill="x", pady=(0, 8))
-        ttk.Label(pfm, text="Confidence profile:").pack(side="left", padx=(0, 6))
-        self.conf_profile_var = tk.StringVar(value=self.cfg.get("confidence_profile", "balanced"))
-        ttk.Combobox(
-            pfm,
-            textvariable=self.conf_profile_var,
-            values=list(CONFIDENCE_PROFILES.keys()),
-            state="readonly",
-            width=12,
+        cf = ttk.Frame(main)
+        cf.pack(fill="x", pady=(2, 6))
+        ttk.Label(cf, text="Confidence profile:").pack(side="left", padx=(0, 6))
+        self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "strict"))
+        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "all"], state="readonly", width=12)
+        conf_cb.pack(side="left")
+
+        mf = ttk.Frame(main)
+        mf.pack(fill="x", pady=(2, 6))
+        ttk.Label(mf, text="Cue colors:").pack(side="left", padx=(0, 6))
+        self.color_mode_var = tk.StringVar(value=self.cfg.get("color_mode", "section"))
+        ttk.Radiobutton(
+            mf, text="By section (same label = same color)", variable=self.color_mode_var,
+            value="section", command=self.refresh_preview_bar
+        ).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(
+            mf, text="By pad slot (each cue differs)", variable=self.color_mode_var,
+            value="slot", command=self.refresh_preview_bar
         ).pack(side="left")
 
-        color_frame = ttk.Frame(main)
-        color_frame.pack(fill="x", pady=(0, 8))
-        ttk.Label(color_frame, text="Cue colors:").pack(side="left", padx=(0, 6))
-        self.cue_color_mode_var = tk.StringVar(value=self.cfg.get("cue_color_mode", "section"))
-        ttk.Radiobutton(
-            color_frame,
-            text="By section (same label = same color)",
-            variable=self.cue_color_mode_var,
-            value="section",
-            command=self.update_color_preview,
-        ).pack(side="left")
-        ttk.Radiobutton(
-            color_frame,
-            text="By pad slot (each cue differs)",
-            variable=self.cue_color_mode_var,
-            value="slot",
-            command=self.update_color_preview,
-        ).pack(side="left", padx=(10, 0))
-        self.color_preview = tk.Canvas(
-            main,
-            height=34,
-            bg="#18181b",
-            highlightthickness=0,
-        )
-        self.color_preview.pack(fill="x", pady=(0, 8))
-        self.color_preview.bind("<Configure>", lambda _event: self.update_color_preview())
-        self.root.after(0, self.update_color_preview)
+        self.preview_frame = ttk.Frame(main)
+        self.preview_frame.pack(fill="x", pady=(4, 10))
+        self.preview_btns = []
+        for idx in range(8):
+            b = tk.Button(
+                self.preview_frame, text="", font=("Segoe UI", 9, "bold"),
+                fg="#000000", relief="flat", height=1
+            )
+            b.pack(side="left", fill="x", expand=True, padx=2)
+            self.preview_btns.append(b)
+        self.refresh_preview_bar()
 
         self.vdj_var = tk.BooleanVar(value=True)
         self.ser_var = tk.BooleanVar(value=True)
@@ -785,43 +477,22 @@ class AutoCueApp:
 
         self.prog = ttk.Progressbar(main, mode="determinate")
         self.prog.pack(fill="x", pady=6)
-        self.logbox = tk.Text(main, height=11, bg="#09090b", fg="#a1a1aa", font=("Consolas", 9), relief="flat")
+        self.logbox = tk.Text(main, height=10, bg="#09090b", fg="#a1a1aa", font=("Consolas", 9), relief="flat")
         self.logbox.pack(fill="both", expand=True)
 
-    def open_cue_editor(self):
-        def saved():
-            self.update_color_preview()
-            self.log("Saved custom cue labels and colors to config.json.")
-        CueEditorDialog(self.root, self.cfg, saved)
+    def refresh_preview_bar(self):
+        sample_keys = ["trim", "verse", "chorus", "verse", "chorus", "buildup", "chorus", "outro"]
+        mode = self.color_mode_var.get()
+        for idx, key in enumerate(sample_keys):
+            label, sec_col = self.cfg["cues"].get(key, DEFAULT_CUE_STYLES[key])
+            col = PAD_SLOT_COLORS[idx] if mode == "slot" else sec_col
+            self.preview_btns[idx].config(text=label, bg=col)
 
-    def update_color_preview(self):
-        if not hasattr(self, "color_preview"):
-            return
-        width = max(320, self.color_preview.winfo_width())
-        self.color_preview.delete("all")
-        preview = [
-            (0, "Trim", self.cfg["cues"]["trim"][1]),
-            (1, "Verse", self.cfg["cues"]["verse"][1]),
-            (2, "Chorus", self.cfg["cues"]["chorus"][1]),
-            (3, "Verse", self.cfg["cues"]["verse"][1]),
-            (4, "Chorus", self.cfg["cues"]["chorus"][1]),
-            (5, "Buildup", self.cfg["cues"]["buildup"][1]),
-            (6, "Chorus", self.cfg["cues"]["chorus"][1]),
-            (7, "Outro", self.cfg["cues"]["outro"][1]),
-        ]
-        preview = apply_cue_color_mode(preview, self.cue_color_mode_var.get())
-        gap = 4
-        box_width = (width - gap * (len(preview) - 1)) / len(preview)
-        for i, (_, name, color) in enumerate(preview):
-            x1 = i * (box_width + gap)
-            self.color_preview.create_rectangle(x1, 0, x1 + box_width, 30, fill=color, outline=color)
-            self.color_preview.create_text(
-                x1 + box_width / 2,
-                15,
-                text=name,
-                fill="#000000",
-                font=("Segoe UI", 8, "bold"),
-            )
+    def open_cue_editor(self):
+        def _after_save():
+            self.refresh_preview_bar()
+            self.log("Saved custom cue labels and colors to config.json.")
+        CueEditorDialog(self.root, self.cfg, _after_save)
 
     def on_save_token(self):
         self.cfg["hf_token"] = self.hf_var.get().strip()
@@ -844,43 +515,33 @@ class AutoCueApp:
     def request_stop(self):
         self.stop_event.set()
         self.xbtn.config(state="disabled")
-        self.log("Stop requested — finishing current track cleanly, then stopping...")
+        self.log(f"Stop requested — finishing active mini-batch (up to {BATCH_SIZE} tracks), then stopping...")
 
     def start(self):
         t = self.path_var.get().strip()
         if not t or not os.path.exists(t):
             messagebox.showerror("Error", "Select a valid file or folder first.")
             return
-        selected_profile = self.conf_profile_var.get().strip().lower()
-        selected_color_mode = self.cue_color_mode_var.get().strip().lower()
-        if selected_profile not in CONFIDENCE_PROFILES:
-            selected_profile = "balanced"
-            self.conf_profile_var.set(selected_profile)
-        if selected_color_mode not in ("section", "slot"):
-            selected_color_mode = "section"
-            self.cue_color_mode_var.set(selected_color_mode)
-
-        needs_save = False
-        if self.hf_var.get().strip() != self.cfg.get("hf_token", ""):
-            self.cfg["hf_token"] = self.hf_var.get().strip()
-            needs_save = True
-        if selected_profile != self.cfg.get("confidence_profile", "balanced"):
-            self.cfg["confidence_profile"] = selected_profile
-            needs_save = True
-        if selected_color_mode != self.cfg.get("cue_color_mode", "section"):
-            self.cfg["cue_color_mode"] = selected_color_mode
-            needs_save = True
-        if needs_save:
-            save_config(self.cfg)
+        self.cfg["hf_token"] = self.hf_var.get().strip()
+        self.cfg["confidence"] = self.conf_var.get()
+        self.cfg["color_mode"] = self.color_mode_var.get()
+        save_config(self.cfg)
         self.stop_event.clear()
         self.sbtn.config(state="disabled")
         self.xbtn.config(state="normal")
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
+    def _run_batch_inference(self, paths):
+        with torch.inference_mode():
+            if COMPUTE_DEVICE == "cuda":
+                with torch.amp.autocast("cuda"):
+                    return allin1_infer.analyze(paths, device=COMPUTE_DEVICE)
+            return allin1_infer.analyze(paths, device=COMPUTE_DEVICE)
 
     def worker(self, target):
+        self.log(f"Hardware: {COMPUTE_LABEL} | Batch size: {BATCH_SIZE}")
         exts = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a")
-        files = [target] if os.path.isfile(target) else [
+        all_files = [target] if os.path.isfile(target) else [
             os.path.join(r, f) for r, _, fs in os.walk(target) for f in fs if f.lower().endswith(exts)
         ]
         db_path = get_db_path(target) if self.vdj_var.get() else None
@@ -899,77 +560,86 @@ class AutoCueApp:
                     fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
                     lookup[os.path.normcase(os.path.abspath(fp))] = (rp, s)
 
-        self.root.after(0, lambda: self.prog.config(maximum=max(1, len(files)), value=0))
-        batch_start = time.perf_counter()
+        queue = []
+        skipped_cues, skipped_long = 0, 0
+        for fp in all_files:
+            ent = lookup.get(os.path.normcase(os.path.abspath(fp)))
+            if not self.ovr_var.get() and self.vdj_var.get() and ent and not self.ser_var.get() and not self.rbx_var.get():
+                if any(p.get("Type") == "cue" for p in ent[1].findall("Poi")):
+                    skipped_cues += 1
+                    continue
+            meta = get_audio_meta(fp, ent)
+            if meta["duration"] > 15 * 60:
+                skipped_long += 1
+                continue
+            queue.append((fp, ent, meta))
 
-        for i, fp in enumerate(files, 1):
+        if skipped_cues or skipped_long:
+            self.log(f"Pre-filtered {len(all_files)} files -> {len(queue)} to scan ({skipped_cues} already cued, {skipped_long} >15 min)")
+
+        total = len(queue)
+        self.root.after(0, lambda: self.prog.config(maximum=max(1, total), value=0))
+        batch_start = time.perf_counter()
+        processed = 0
+
+        for start_idx in range(0, total, BATCH_SIZE):
             if self.stop_event.is_set():
                 self.log("Stopped by user.")
                 break
 
-            ent = lookup.get(os.path.normcase(os.path.abspath(fp)))
-            if not self.ovr_var.get() and self.vdj_var.get() and ent and not self.ser_var.get() and not self.rbx_var.get():
-                has_cues = any(p.get("Type") == "cue" for p in ent[1].findall("Poi"))
-                has_aisec = song_has_aisec_loops(ent[1])
-                if has_aisec:
-                    xml_text, cleaned = remove_aisec_loops(xml_text, ent[0])
-                    if cleaned:
-                        with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-                            f.write(xml_text)
-                        self.log(f"[{i}/{len(files)}] Cleaned legacy [AISEC] loops: {os.path.basename(fp)}")
-                if has_cues:
-                    self.log(f"[{i}/{len(files)}] Skipping (already has cues): {os.path.basename(fp)}")
-                    self.root.after(0, lambda v=i: self.prog.config(value=v))
+            chunk = queue[start_idx:start_idx + BATCH_SIZE]
+            chunk_paths = [item[0] for item in chunk]
+            chunk_t0 = time.perf_counter()
+            self.log(f"[{start_idx + 1}-{start_idx + len(chunk)}/{total}] Batch analyzing {len(chunk)} track(s)...")
+
+            try:
+                results = self._run_batch_inference(chunk_paths)
+                if not isinstance(results, list):
+                    results = [results]
+            except Exception:
+                results = []
+                for p in chunk_paths:
+                    try:
+                        results.append(self._run_batch_inference([p])[0])
+                    except Exception as e:
+                        results.append(e)
+
+            if self.stop_event.is_set():
+                self.log("Stopped by user (discarded partial batch).")
+                break
+
+            vdj_dirty = False
+            for (fp, ent, meta), res in zip(chunk, results):
+                processed += 1
+                if isinstance(res, Exception):
+                    self.log(f"  -> Error ({os.path.basename(fp)}): {res}")
                     continue
 
-            meta = get_audio_meta(fp, ent)
-            if meta["duration"] > 15 * 60:
-                self.log(f"[{i}/{len(files)}] Skipping (> 15 min mix/file): {os.path.basename(fp)}")
-                self.root.after(0, lambda v=i: self.prog.config(value=v))
-                continue
-
-            song_start = time.perf_counter()
-            self.log(f"[{i}/{len(files)}] Analyzing: {os.path.basename(fp)}...")
-            try:
-                analysis = allin1_infer.analyze(
-                    fp,
-                    include_activations=True,
-                    include_embeddings=True,
-                )
-                corrected_segments = correct_verse_chorus_labels(
-                    analysis.segments,
-                    analysis,
-                    fp,
-                    profile=self.conf_profile_var.get().strip().lower(),
-                )
-                cues = refine_labels(corrected_segments, self.cfg["cues"])
-                if self.stop_event.is_set():
-                    self.log("Stopped by user (discarded partial track).")
-                    break
+                cues = refine_labels(res.segments, self.cfg["cues"])
                 if not cues:
                     continue
 
+                use_slot_colors = (self.color_mode_var.get() == "slot")
                 snapped_cues = [
-                    (p if (ent is None or n == self.cfg["cues"]["trim"][0]) else snap_grid(p, ent[1]), n, c)
-                    for p, n, c in cues[:8]
+                    (
+                        p if (ent is None or n == self.cfg["cues"]["trim"][0]) else snap_grid(p, ent[1]),
+                        n,
+                        PAD_SLOT_COLORS[idx] if use_slot_colors else c,
+                    )
+                    for idx, (p, n, c) in enumerate(cues[:8])
                 ]
-                snapped_cues = dedupe_cues_by_position(snapped_cues)
-                snapped_cues = apply_cue_color_mode(
-                    snapped_cues,
-                    self.cue_color_mode_var.get().strip().lower(),
-                )
-                snapped_cues = snapped_cues[:8]
+
 
                 if self.ser_var.get() and fp.lower().endswith((".mp3", ".flac", ".aif", ".aiff")):
-                    write_serato_cues(fp, snapped_cues)
-                    self.log(f"  -> Serato tags saved: {[c[1] for c in snapped_cues]}")
+                    try:
+                        write_serato_cues(fp, snapped_cues)
+                    except Exception as e:
+                        self.log(f"  -> Serato tag error ({os.path.basename(fp)}): {e}")
 
                 if self.vdj_var.get() and ent:
                     xml_text, ok = inject_xml(xml_text, ent[0], snapped_cues)
                     if ok:
-                        with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-                            f.write(xml_text)
-                        self.log(f"  -> VDJ DB saved: {[p[1] for p in snapped_cues]}")
+                        vdj_dirty = True
 
                 if self.rbx_var.get():
                     rbx_tracks.append({
@@ -982,11 +652,16 @@ class AutoCueApp:
                         "cues": snapped_cues,
                     })
 
-                elapsed = time.perf_counter() - song_start
-                self.log(f"  -> Completed in {elapsed:.1f}s")
-            except Exception as e:
-                self.log(f"  -> Error: {e}")
-            self.root.after(0, lambda v=i: self.prog.config(value=v))
+                self.log(f"  -> {os.path.basename(fp)}: {[c[1] for c in snapped_cues]}")
+
+            if vdj_dirty and db_path:
+                with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                    f.write(xml_text)
+
+            chunk_elapsed = time.perf_counter() - chunk_t0
+            per_track = chunk_elapsed / max(1, len(chunk))
+            self.log(f"  Batch finished in {chunk_elapsed:.1f}s ({per_track:.1f}s/track)")
+            self.root.after(0, lambda v=processed: self.prog.config(value=v))
 
         if self.rbx_var.get() and rbx_tracks:
             out_dir = os.path.dirname(target) if os.path.isfile(target) else target
@@ -996,7 +671,7 @@ class AutoCueApp:
 
         if not self.stop_event.is_set():
             total_elapsed = time.perf_counter() - batch_start
-            self.log(f"Done! Total time: {total_elapsed:.1f}s")
+            self.log(f"Done! Processed {processed} track(s) in {total_elapsed:.1f}s")
         self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled")))
 
 if __name__ == "__main__":
