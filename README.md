@@ -1,9 +1,5 @@
 # AI DJ Auto-Cue (VirtualDJ & Serato)
 
-<a href="https://google.com" target="_blank">
-  <img src="https://google.com" alt="Open In Colab" />
-</a>
-
 <img width="652" height="632" alt="4dWLYLS0fp" src="https://github.com/user-attachments/assets/62b29aa0-8dc4-4711-baa1-228654cd303e" /> <img width="652" height="632" alt="image" src="https://github.com/user-attachments/assets/a5a0d2bd-a791-47e7-bbb6-e981ad0746ed" />
 
 
