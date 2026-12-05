@@ -21,16 +21,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          
+
       - name: Install FFmpeg
         uses: FedericoCarboni/setup-ffmpeg@v3
         with:
           ffmpeg-version: release
 
-      - name: Install Python dependencies
+      - name: Install Python dependencies (with AMD/Intel DirectML GPU support)
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller torch torchaudio all-in-one-infer mutagen numpy scipy
+          pip install pyinstaller torch torchaudio torch-directml all-in-one-infer mutagen numpy scipy
 
       - name: Build Windows executable with PyInstaller
         shell: pwsh
@@ -41,6 +41,7 @@ jobs:
             --name "AI-DJ-AutoCue" `
             --collect-all "allin1_infer" `
             --collect-all "demucs_infer" `
+            --collect-all "torch_directml" `
             --collect-all "julius" `
             --collect-all "hydra" `
             --collect-all "omegaconf" `
