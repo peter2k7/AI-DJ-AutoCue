@@ -1,0 +1,260 @@
+import argparse
+import glob
+import hashlib
+import os
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchaudio
+
+CUE_CLASSES = ["trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro"]
+LABEL_TO_IDX = {name: i for i, name in enumerate(CUE_CLASSES)}
+NUM_CLASSES = len(CUE_CLASSES)
+
+def find_ffmpeg():
+    if os.name == "nt":
+        ff = glob.glob(
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffmpeg.exe"),
+            recursive=True,
+        )
+        if ff:
+            return ff[0]
+    else:
+        for mac_path in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if os.path.exists(mac_path):
+                return mac_path
+    return "ffmpeg"
+
+FFMPEG_BIN = find_ffmpeg()
+
+def decode_audio(filepath, sr=44100):
+    si = subprocess.STARTUPINFO() if os.name == "nt" else None
+    if si:
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    cmd = [
+        FFMPEG_BIN, "-v", "error", "-i", str(filepath),
+        "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", str(sr), "-"
+    ]
+    raw = subprocess.check_output(cmd, startupinfo=si)
+    mono = np.frombuffer(raw, dtype=np.float32).copy()
+    return torch.from_numpy(mono), sr
+
+def extract_features(filepath, device="cuda"):
+    mono, sr = decode_audio(filepath, sr=44100)
+    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    with torch.inference_mode():
+        x = mono.to(dev)
+        hop = 1024  # ~43.07 frames/sec
+        mel_tf = torchaudio.transforms.MelSpectrogram(
+            sample_rate=sr, n_fft=4096, hop_length=hop, n_mels=64, f_min=30.0, f_max=16000.0
+        ).to(dev)
+        mel = torch.log1p(mel_tf(x))  # [64, T]
+        mel = (mel - mel.mean(dim=1, keepdim=True)) / (mel.std(dim=1, keepdim=True) + 1e-6)
+        flux = F.pad(torch.clamp(mel[:, 1:] - mel[:, :-1], min=0.0).mean(dim=0, keepdim=True), (1, 0))
+        rms = torch.sqrt(
+            F.avg_pool1d(x.view(1, 1, -1) ** 2, kernel_size=4096, stride=hop, padding=2048).squeeze(0)[:, :mel.shape[1]] + 1e-12
+        )
+        rms = (rms - rms.mean()) / (rms.std() + 1e-6)
+        feats = torch.cat([mel, flux, rms], dim=0).cpu()  # [66, T]
+    return feats, sr / float(hop)
+
+class ResBlock1D(nn.Module):
+    def __init__(self, channels, dilation=1):
+        super().__init__()
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size=5, padding=2 * dilation, dilation=dilation)
+        self.bn1 = nn.BatchNorm1d(channels)
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size=5, padding=2 * dilation, dilation=dilation)
+        self.bn2 = nn.BatchNorm1d(channels)
+
+    def forward(self, x):
+        h = F.gelu(self.bn1(self.conv1(x)))
+        h = self.bn2(self.conv2(h))
+        return F.gelu(x + h)
+
+class TurboCueNet(nn.Module):
+    def __init__(self, in_features=66, hidden_dim=128, num_classes=NUM_CLASSES):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv1d(in_features, hidden_dim, kernel_size=7, padding=3),
+            nn.BatchNorm1d(hidden_dim),
+            nn.GELU(),
+        )
+        self.blocks = nn.Sequential(
+            ResBlock1D(hidden_dim, dilation=1),
+            ResBlock1D(hidden_dim, dilation=2),
+            ResBlock1D(hidden_dim, dilation=4),
+        )
+        self.gru = nn.GRU(
+            input_size=hidden_dim,
+            hidden_size=hidden_dim // 2,
+            num_layers=2,
+            batch_first=True,
+            bidirectional=True,
+            dropout=0.15,
+        )
+        self.sec_head = nn.Linear(hidden_dim, num_classes)
+        self.bnd_head = nn.Linear(hidden_dim, 1)
+
+    def forward(self, x):
+        # x: [B, 66, T]
+        h = self.blocks(self.stem(x))       # [B, H, T]
+        h_seq, _ = self.gru(h.transpose(1, 2))  # [B, T, H]
+        sec_logits = self.sec_head(h_seq).transpose(1, 2)  # [B, C, T]
+        bnd_logits = self.bnd_head(h_seq).squeeze(-1)      # [B, T]
+        return sec_logits, bnd_logits
+def parse_vdj_training_tracks(db_path, min_cues=4):
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"VirtualDJ database not found: {db_path}")
+    with open(db_path, "r", encoding="utf-8-sig") as f:
+        root = ET.fromstring(f.read())
+    drv = os.path.splitdrive(os.path.abspath(db_path))[0]
+    samples = []
+
+    alias_map = {
+        "trim": "trim", "start": "trim",
+        "intro": "intro",
+        "verse": "verse",
+        "buildup": "buildup", "build": "buildup", "riser": "buildup",
+        "drop": "drop", "inst": "drop", "instrumental": "drop",
+        "break": "break", "bridge": "break", "breakdown": "break",
+        "chorus": "chorus", "hook": "chorus", "vocal": "chorus",
+        "post": "post", "post-chorus": "post",
+        "outro": "outro", "end": "outro",
+    }
+
+    for song in root.findall("Song"):
+        rp = song.get("FilePath")
+        if not rp:
+            continue
+        fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
+        if not os.path.exists(fp):
+            continue
+        infos = song.find("Infos")
+        dur = float(infos.get("SongLength", 0)) if infos is not None else 0.0
+        if dur < 30.0 or dur > 900.0:
+            continue
+
+        cues = []
+        for p in song.findall("Poi"):
+            if p.get("Type") != "cue" or not p.get("Pos"):
+                continue
+            raw_name = (p.get("Name") or "").strip().lower()
+            mapped = alias_map.get(raw_name)
+            if mapped is None:
+                for k, v in alias_map.items():
+                    if k in raw_name:
+                        mapped = v
+                        break
+            if mapped is not None:
+                cues.append((float(p.get("Pos")), LABEL_TO_IDX[mapped]))
+
+        cues.sort(key=lambda x: x[0])
+        if len(cues) >= min_cues:
+            samples.append((fp, dur, cues))
+    return samples
+
+def build_targets(num_frames, fps, cues):
+    sec_target = torch.full((num_frames,), fill_value=LABEL_TO_IDX["verse"], dtype=torch.long)
+    bnd_target = torch.zeros((num_frames,), dtype=torch.float32)
+
+    for idx, (pos_sec, cls_id) in enumerate(cues):
+        f0 = max(0, min(num_frames - 1, int(round(pos_sec * fps))))
+        f1 = num_frames if (idx + 1 >= len(cues)) else max(f0 + 1, min(num_frames, int(round(cues[idx + 1][0] * fps))))
+        sec_target[f0:f1] = cls_id
+
+        # Smooth Gaussian boundary target (+/- 0.75s window)
+        rad = max(2, int(round(fps * 0.75)))
+        for offset in range(-rad, rad + 1):
+            fi = f0 + offset
+            if 0 <= fi < num_frames:
+                val = float(np.exp(-0.5 * (offset / (rad * 0.45)) ** 2))
+                if val > bnd_target[fi]:
+                    bnd_target[fi] = val
+    return sec_target, bnd_target
+
+def train(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Training TurboCueNet on: {device.upper()}")
+    samples = parse_vdj_training_tracks(args.db, min_cues=args.min_cues)
+    print(f"Found {len(samples)} labeled tracks in {args.db}")
+    if len(samples) < 10:
+        print("Need at least 10 cued tracks in VirtualDJ database.xml to train. Scan a folder with 'strict' or 'balanced' first!")
+        return
+
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "train_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    dataset = []
+    t0 = time.perf_counter()
+    for i, (fp, dur, cues) in enumerate(samples, 1):
+        h = hashlib.md5(os.path.abspath(fp).encode("utf-8")).hexdigest()
+        cpath = os.path.join(cache_dir, f"{h}.pt")
+        if os.path.exists(cpath):
+            feats, fps = torch.load(cpath, weights_only=True)
+        else:
+            try:
+                feats, fps = extract_features(fp, device=device)
+                torch.save((feats, fps), cpath)
+            except Exception as e:
+                print(f"  [Skip] {os.path.basename(fp)}: {e}")
+                continue
+        sec_y, bnd_y = build_targets(feats.shape[1], fps, cues)
+        dataset.append((feats, sec_y, bnd_y))
+        if i % 25 == 0 or i == len(samples):
+            print(f"  Cached/loaded {i}/{len(samples)} tracks ({time.perf_counter() - t0:.1f}s)")
+
+    model = TurboCueNet(in_features=66, hidden_dim=128, num_classes=NUM_CLASSES).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    bce_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([8.0], device=device))
+
+    print(f"\nStarting training for {args.epochs} epochs on {len(dataset)} tracks...")
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        perm = np.random.permutation(len(dataset))
+        tot_loss, correct, total_frames = 0.0, 0, 0
+        for idx in perm:
+            feats, sec_y, bnd_y = dataset[idx]
+            x = feats.unsqueeze(0).to(device)
+            sy = sec_y.unsqueeze(0).to(device)
+            by = bnd_y.unsqueeze(0).to(device)
+
+            optimizer.zero_grad()
+            sec_logits, bnd_logits = model(x)
+            loss_sec = F.cross_entropy(sec_logits, sy)
+            loss_bnd = bce_loss(bnd_logits, by)
+            loss = loss_sec + (1.5 * loss_bnd)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+            tot_loss += float(loss.item())
+            preds = sec_logits.argmax(dim=1)
+            correct += int((preds == sy).sum().item())
+            total_frames += sy.numel()
+
+        scheduler.step()
+        acc = 100.0 * correct / max(1, total_frames)
+        if epoch % 5 == 0 or epoch == 1 or epoch == args.epochs:
+            print(f"Epoch {epoch:02d}/{args.epochs} | Loss: {tot_loss / len(dataset):.4f} | Frame Accuracy: {acc:.1f}%")
+
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turbo_cuenet.pt")
+    torch.save({
+        "state_dict": model.state_dict(),
+        "classes": CUE_CLASSES,
+        "in_features": 66,
+        "hidden_dim": 128,
+    }, out_path)
+    print(f"\nSaved trained model weights to: {out_path}")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train TurboCueNet from VirtualDJ database cues")
+    parser.add_argument("--db", default=r"D:\VirtualDJ\database.xml", help="Path to VirtualDJ database.xml")
+    parser.add_argument("--epochs", type=int, default=35, help="Number of training epochs")
+    parser.add_argument("--min-cues", type=int, default=4, help="Minimum cues per song to include in training")
+    train(parser.parse_args())
