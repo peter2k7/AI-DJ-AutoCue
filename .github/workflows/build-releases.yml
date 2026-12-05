@@ -23,14 +23,14 @@ jobs:
           python-version: "3.12"
 
       - name: Install FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
+        uses: FedericoCarboni/setup-ffmpeg@v4
         with:
           ffmpeg-version: release
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller torch torchaudio allin1-infer mutagen numpy scipy
+          pip install pyinstaller torch torchaudio all-in-one-infer mutagen numpy scipy
 
       - name: Build Windows executable with PyInstaller
         shell: pwsh
@@ -78,7 +78,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller torch torchaudio allin1-infer mutagen numpy scipy
+          pip install pyinstaller torch torchaudio all-in-one-infer mutagen numpy scipy
 
       - name: Build macOS .app bundle with PyInstaller
         run: |
