@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
@@ -25,23 +25,47 @@ from mutagen.id3 import ID3, GEOB, ID3NoHeaderError
 from mutagen.flac import FLAC
 from mutagen.aiff import AIFF
 
+try:
+    import torch_directml as _torch_dml
+except Exception:
+    _torch_dml = None
+
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
+def _resolve_torch_device(device):
+    if isinstance(device, torch.device):
+        return device
+    if device == "cuda" and torch.cuda.is_available():
+        return torch.device("cuda")
+    if device == "mps" and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return torch.device("mps")
+    if device not in ("cpu", "cuda", "mps") and device is not None:
+        return device
+    return torch.device("cpu")
+
 def get_compute_device():
     threads = os.cpu_count() or 4
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         name = props.name
         vram_gb = props.total_memory / (1024 ** 3)
+        vendor = "AMD ROCm GPU" if getattr(torch.version, "hip", None) else "NVIDIA CUDA GPU"
         if vram_gb >= 15.0:
             rec_batch = 4
         elif vram_gb >= 9.5:
             rec_batch = 2
         else:
             rec_batch = 1
-        return "cuda", f"NVIDIA CUDA GPU ({name}, {vram_gb:.1f} GB VRAM)", rec_batch, 1
+        return "cuda", f"{vendor} ({name}, {vram_gb:.1f} GB VRAM)", rec_batch, 1
+    if _torch_dml is not None:
+        try:
+            dml_dev = _torch_dml.device()
+            dml_name = _torch_dml.device_name(0) if hasattr(_torch_dml, "device_name") else "AMD / Intel DirectML GPU"
+            return dml_dev, f"DirectML GPU ({dml_name})", 1, 1
+        except Exception:
+            pass
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps", "Apple Silicon GPU (MPS)", 1, 1
     try:
@@ -52,6 +76,7 @@ def get_compute_device():
     return "cpu", f"CPU ({threads} threads)", 1, rec_workers
 
 COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
+IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str)
 
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
@@ -283,12 +308,12 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.4.0" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.5.0" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
         fp = item["filepath"]
-        title = xml_escape(item.get("title") or os.path.splitext(os.path.basename(fp))[0].rstrip(" .") or "Track")
+        title = xml_escape(item.get("title") or os.path.splitext(os.path.basename(fp))[0])
         artist = xml_escape(item.get("artist") or "")
         total_sec = int(round(item.get("duration", 0)))
         bpm = item.get("bpm", 0.0)
@@ -328,18 +353,38 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     ])
     with open(xml_out_path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(lines))
-_DEMUCS_STEM_MODEL = {"model": None}
+_DEMUCS_STEM_MODEL = {"model": None, "device": None}
 
 def _get_demucs_stem_model(device="cuda"):
-    if _DEMUCS_STEM_MODEL["model"] is not None:
-        return _DEMUCS_STEM_MODEL["model"]
+    dev = _resolve_torch_device(device)
+    if _DEMUCS_STEM_MODEL["model"] is not None and str(_DEMUCS_STEM_MODEL["device"]) == str(dev):
+        return _DEMUCS_STEM_MODEL["model"], dev
     from demucs_infer.pretrained import get_model
-    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
     mdl = get_model("htdemucs")
     mdl.to(dev)
     mdl.eval()
     _DEMUCS_STEM_MODEL["model"] = mdl
-    return mdl
+    _DEMUCS_STEM_MODEL["device"] = dev
+    return mdl, dev
+
+def _run_htdemucs_with_fallback(wav, device):
+    from demucs_infer.apply import apply_model
+    mdl, dev = _get_demucs_stem_model(device)
+    try:
+        mix = wav.unsqueeze(0).to(dev)
+        ref = mix.mean(0)
+        mix_norm = (mix - ref.mean()) / (ref.std() + 1e-8)
+        sources = apply_model(mdl, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
+        sources = sources * (ref.std() + 1e-8) + ref.mean()
+        return {name: sources[i].cpu() for i, name in enumerate(list(mdl.sources))}
+    except Exception:
+        mdl_cpu, cpu_dev = _get_demucs_stem_model("cpu")
+        mix = wav.unsqueeze(0).to(cpu_dev)
+        ref = mix.mean(0)
+        mix_norm = (mix - ref.mean()) / (ref.std() + 1e-8)
+        sources = apply_model(mdl_cpu, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
+        sources = sources * (ref.std() + 1e-8) + ref.mean()
+        return {name: sources[i].cpu() for i, name in enumerate(list(mdl_cpu.sources))}
 
 def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False, device="cuda", overwrite=False):
     vdj_out = filepath + ".vdjstems"
@@ -359,33 +404,22 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
         wav = wav.repeat(2, 1)
 
     with torch.inference_mode():
-        from demucs_infer.apply import apply_model
-        mdl = _get_demucs_stem_model(device)
-        dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
-        mix = wav.unsqueeze(0).to(dev)
-        ref = mix.mean(0)
-        mix_norm = (mix - ref.mean()) / (ref.std() + 1e-8)
-        sources = apply_model(mdl, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
-        sources = sources * (ref.std() + 1e-8) + ref.mean()
-        src_names = list(mdl.sources)
-        sep = {name: sources[i].cpu() for i, name in enumerate(src_names)}
-
-        vocals = sep["vocals"].cpu()
-        other = sep["other"].cpu()
-        bass = sep["bass"].cpu()
-        drums = sep["drums"].cpu()
+        sep = _run_htdemucs_with_fallback(wav, device)
+        vocals = sep["vocals"]
+        other = sep["other"]
+        bass = sep["bass"]
+        drums = sep["drums"]
 
         hihat, kick = None, None
         if need_vdj:
-            d = drums.to(dev)
             n_fft = 2048
             hop = 512
-            win = torch.hann_window(n_fft, device=dev)
-            stft = torch.stft(d, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
-            freqs = torch.fft.rfftfreq(n_fft, d=1.0 / sr, device=dev).view(1, -1, 1)
+            win = torch.hann_window(n_fft)
+            stft = torch.stft(drums, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
+            freqs = torch.fft.rfftfreq(n_fft, d=1.0 / sr).view(1, -1, 1)
             hihat_mask = (freqs >= 2400.0).float()
-            hihat = torch.istft(stft * hihat_mask, n_fft=n_fft, hop_length=hop, window=win, length=d.shape[1]).cpu()
-            kick = (drums - hihat).cpu()
+            hihat = torch.istft(stft * hihat_mask, n_fft=n_fft, hop_length=hop, window=win, length=drums.shape[1])
+            kick = drums - hihat
 
     si = subprocess.STARTUPINFO() if os.name == "nt" else None
     if si:
@@ -432,7 +466,6 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
         return "+".join(done_tags)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-
 def get_audio_meta(filepath, vdj_entry=None):
     meta = {"duration": 0.0, "bpm": 0.0, "grid_anchor": None, "title": "", "artist": ""}
     if vdj_entry is not None:
@@ -614,13 +647,14 @@ def _get_turbo_cuenet(device="cpu"):
     if not os.path.exists(weights_path):
         return None, None
     try:
-        ckpt = torch.load(weights_path, map_location=device, weights_only=True)
+        dev = _resolve_torch_device(device)
+        ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
         classes = ckpt.get("classes", ["trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro"])
         mdl = _TurboCueNet(
             in_features=int(ckpt.get("in_features", 70)),
             hidden_dim=int(ckpt.get("hidden_dim", 160)),
             num_classes=len(classes),
-        ).to(device)
+        ).to(dev)
         mdl.load_state_dict(ckpt["state_dict"])
         mdl.eval()
         _TURBO_NET_CACHE["model"] = mdl
@@ -629,12 +663,14 @@ def _get_turbo_cuenet(device="cpu"):
     except Exception:
         return None, None
 def _predict_with_turbo_cuenet(wav, sr, device):
-    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    dev = _resolve_torch_device(device)
     mdl, classes = _get_turbo_cuenet(dev)
     if mdl is None:
         return None
     with torch.inference_mode():
-        x = wav.mean(dim=0).to(dev)
+        # MelSpectrogram STFT runs fastest & most reliably on CPU/CUDA/MPS, then neural forward runs on target GPU
+        spec_dev = dev if str(dev) in ("cuda", "cpu") or str(dev).startswith("cuda") else torch.device("cpu")
+        x = wav.mean(dim=0).to(spec_dev)
         duration = x.numel() / float(sr)
         if duration < 15.0:
             return _SimpleResult([_SimpleSeg(0.0, duration, "intro")])
@@ -642,7 +678,7 @@ def _predict_with_turbo_cuenet(wav, sr, device):
         hop = 1024
         mel_tf = torchaudio.transforms.MelSpectrogram(
             sample_rate=sr, n_fft=4096, hop_length=hop, n_mels=64, f_min=30.0, f_max=16000.0
-        ).to(dev)
+        ).to(spec_dev)
         raw_mel = torch.log1p(mel_tf(x))
         T = raw_mel.shape[1]
         fps = sr / float(hop)
@@ -670,7 +706,12 @@ def _predict_with_turbo_cuenet(wav, sr, device):
             _norm(bass), _norm(mid), _norm(high), _norm(perc),
         ], dim=0).unsqueeze(0)
 
-        sec_logits, bnd_logits = mdl(feats)
+        try:
+            sec_logits, bnd_logits = mdl(feats.to(dev))
+        except Exception:
+            mdl = mdl.to("cpu")
+            sec_logits, bnd_logits = mdl(feats.cpu())
+
         sec_probs = torch.softmax(sec_logits.squeeze(0), dim=0).cpu().numpy()
         bnd_probs = torch.sigmoid(bnd_logits.squeeze(0)).cpu().numpy()
 
@@ -749,7 +790,7 @@ def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None):
     if net_res is not None:
         return net_res, (wav, sr)
 
-    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    dev = torch.device("cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu")
     with torch.inference_mode():
         mono = wav.mean(dim=0).to(dev)
         duration = mono.numel() / float(sr)
@@ -914,11 +955,13 @@ def inject_xml(xml_text, raw_fp, pois):
 
 def estimate_scan_stats(total_tracks, profile):
     if profile == "turbo":
-        sec_per_track = 0.8 if COMPUTE_DEVICE in ("cuda", "mps") else 2.5
+        sec_per_track = 0.8 if (COMPUTE_DEVICE in ("cuda", "mps") or IS_DIRECTML) else 2.5
     elif COMPUTE_DEVICE == "cuda":
         sec_per_track = 24.0 if profile == "fast" else 28.0
     elif COMPUTE_DEVICE == "mps":
         sec_per_track = 22.0 if profile == "fast" else 26.0
+    elif IS_DIRECTML:
+        sec_per_track = 35.0 if profile == "fast" else 42.0
     else:
         cores = os.cpu_count() or 4
         sec_per_track = max(25.0, 120.0 / max(1, cores // 2))
@@ -1179,7 +1222,6 @@ class AutoCueApp:
         self.xbtn.config(state="normal")
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
-
     def _run_batch_inference(self, paths, stem_provider, metas=None):
         do_cues = bool(self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get())
         if not do_cues:
@@ -1354,7 +1396,6 @@ class AutoCueApp:
                         f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
                     self.root.after(0, lambda v=processed: self.prog.config(value=v))
-
         def _analyze_chunk(chunk):
             if self.stop_event.is_set():
                 return chunk, None, 0.0
@@ -1438,4 +1479,3 @@ if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
-
