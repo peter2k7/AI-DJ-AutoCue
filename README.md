@@ -1,4 +1,4 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v1.3.6
+# AI DJ Auto-Cue (VirtualDJ & Serato) v1.4.0
 
 <img width="722" height="825" alt="image" src="https://github.com/user-attachments/assets/f87e5b0b-9fbe-4017-b90a-5f560f561c3e" />
 
@@ -20,10 +20,10 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Outro** (Cyan)
 - or customize colors and labels see Rekordbox support snapshot below
 
-### Acknowledgments
+## Acknowledgments
 
-- **`turbo` (`turbo-spectral`) Engine:** Custom GPU/CPU spectral novelty and sub-bass energy detector built natively with [PyTorch](https://pytorch.org) and [torchaudio](https://pytorch.org), inspired by checkerboard self-similarity novelty methods in Music Information Retrieval (Foote, 2000).
-- **Deep-Learning Structure Analysis (`strict` / `balanced` / `fast`):** Powered by [All-In-One Music Structure Analysis](https://github.com) (`allin1-infer`, Taejun Kim & Juhan Nam) and Meta's [Demucs](https://github.com) source separation.
+- **`TurboCueNet` & `turbo-spectral`:** Custom PyTorch neural architecture and spectral novelty engine built with [PyTorch](https://pytorch.org) and [torchaudio](https://pytorch.org).
+- **Deep-Learning Structure & Stem Models:** Powered by [All-In-One Music Structure Analysis](https://github.com) (`allin1-infer`, Taejun Kim & Juhan Nam) and Meta's [Demucs](https://github.com) (`htdemucs`).
 - **Audio & Tag Processing:** [FFmpeg](https://ffmpeg.org) and [Mutagen](https://readthedocs.io).
 - Please review their licensing terms
 
@@ -54,16 +54,22 @@ Automatically analyzes your music using AI music structure detection and places 
 
 AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple Silicon MPS, or CPU thread count) at startup and fills in recommended defaults—while letting you adjust them anytime:
 
-- **Workers (`rec` auto-detected):** Controls how many tracks are processed in parallel across worker threads.
-  - **GPUs (CUDA / MPS):** Defaults to **`1`** worker so the GPU runs at full speed without thread contention or VRAM spikes (while a background thread pre-decodes the next track via FFmpeg).
-  - **High-Core CPUs (12+ threads):** Defaults to **`2`** workers so multi-core processors can analyze multiple tracks concurrently. Increasing this manually on multi-core desktops can improve throughput at the cost of higher RAM/CPU usage.
-- **Batch (`rec` auto-detected):** Controls how many tracks are grouped into a single neural network pass (`1` for ≤8 GB VRAM GPUs, `2` for 10–12 GB GPUs, `4` for 16 GB+ GPUs). Increasing above the recommended value may exceed GPU VRAM and slow down scans.
-- **Confidence (`strict` / `balanced` / `fast` / `turbo`):**  
-  - **`strict`:** Full 8-model ensemble (`harmonix-all`), filtering out micro-segments shorter than 8 seconds for clean structural cues.
-  - **`balanced`:** Full 8-model ensemble (`harmonix-all`), keeping segments 4 seconds and longer.
-  - **`fast`:** Single-model pass (`harmonix-fold0`) with all detected segments for faster large-library scans.
-  - **`turbo`:** Single-model pass (`turbo-spectral`) skips heavy stem seperation for faster large-library scans.
-- **Max min (`0 = off`):** Automatically skips tracks longer than the specified duration (e.g., long DJ mixes or podcasts).
+- **4 Speed & Accuracy Profiles:**
+  - **`turbo` (`TurboCueNet`):** Custom-trained PyTorch 1D-ResNet + BiGRU neural network (`turbo_cuenet.pt`) running at **~0.5 seconds per track** on GPU (`~1.5s` on CPU) with automatic fallback to `turbo-spectral`.
+  - **`fast` (`harmonix-fold0`):** Demucs source separation + single-fold Harmonix deep-learning structure model.
+  - **`balanced` (`harmonix-all`):** Full 8-model Harmonix ensemble + Demucs source separation (`>= 4s` minimum section length).
+  - **`strict` (`harmonix-all`):** Full 8-model Harmonix ensemble with clean DJ macro-section filtering (`>= 8s` minimum section length).
+- **Multi-DJ Cue & Color Sync:**
+  - **VirtualDJ (`database.xml`):** Writes `<Poi Type="cue">` points with automatic `.bak` backup, 5-track incremental saves, and **32-bit unsigned ARGB** colors (`By section` or `By pad slot`).
+  - **Serato DJ Pro:** Embeds `Serato Markers2` (`CUE` + `COLOR`) directly into **MP3 (ID3 GEOB)**, **FLAC**, and **AIFF** tags while preserving original file timestamps (`os.utime`).
+  - **rekordbox:** Exports a ready-to-import `ai_autocue_rekordbox.xml` playlist with `<TEMPO>` beatgrid anchors and RGB `<POSITION_MARK>` hot cues.
+- **Beatgrid & Sub-Bass Drop Snapping:**
+  - Snaps detected transitions onto VirtualDJ's beatgrid (`beatgrid` / `cutStart` / `Phase`) and aligns `Drop` and `Chorus` cues onto the exact bar where sub-bass energy surges.
+- **Pre-Computed DJ Stems Export:**
+  - **VirtualDJ 5-Stem (`.vdjstems`):** Generates native 5-stream Matroska AAC (`48 kHz`) `.vdjstems` files (`vocal`, `hihat`, `bass`, `instruments`, `kick`) right next to your audio files for instant zero-CPU deck loading.
+  - **Universal 4-Stem 320kbps MP3s:** Exports `Stems/<TrackName>/vocals.mp3`, `drums.mp3`, `bass.mp3`, and `melody.mp3` for mashups, acapellas, and instrumentals in Serato DJ Pro, rekordbox, or any DAW.
+- **Customizable Cue Labels & Colors:**
+  - Rename any of the 9 cue types (`Trim`, `Intro`, `Verse`, `Buildup`, `Drop`, `Break`, `Chorus`, `Post`, `Outro`) and pick custom hex colors with a live 8-pad preview bar.
   
 - ### Analysis Engines & Confidence Profiles
 
@@ -76,6 +82,13 @@ Choose between deep-learning neural structure analysis or ultra-fast GPU spectra
 
 > **Tip:** All modes automatically snap cue points to your VirtualDJ beatgrid's 4-bar phrase boundaries (`16 beats`) and align `Drop` / `Chorus` cues to the exact sub-bass downbeat when beatgrid metadata is available.
 
+## Training / Fine-Tuning `TurboCueNet` (`train_turbo_model.py`)
+
+Want `turbo` mode (`~0.5s/track`) to match your own music library or genre style? Run the included teacher-student distillation script to fine-tune `turbo_cuenet.pt` using `harmonix-all`:
+
+```bash
+python train_turbo_model.py --teacher-folder "D:\Music\YourTrainingFolder" --max-tracks 150 --epochs 45
+```
 
 
 
