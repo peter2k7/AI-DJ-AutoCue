@@ -38,6 +38,8 @@ echo "[4/4] Copying app files to ~/vdj-ai..."
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cp -f "$SCRIPT_DIR/gui_autocue.py" "$HOME/vdj-ai/gui_autocue.py"
 cp -f "$SCRIPT_DIR/run.command" "$HOME/vdj-ai/run.command"
+[ -f "$SCRIPT_DIR/train_turbo_model.py" ] && cp -f "$SCRIPT_DIR/train_turbo_model.py" "$HOME/vdj-ai/train_turbo_model.py"
+[ -f "$SCRIPT_DIR/turbo_cuenet.pt" ] && cp -f "$SCRIPT_DIR/turbo_cuenet.pt" "$HOME/vdj-ai/turbo_cuenet.pt"
 chmod +x "$HOME/vdj-ai/run.command" "$SCRIPT_DIR/run.command"
 
 echo ""
