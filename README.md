@@ -42,15 +42,22 @@ Please visit their links to review their licensing terms.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
 - **Confidence Profiles:** Choose `fast`, `balanced`, or `strict` confidence behavior to control how aggressively verse/chorus corrections are applied.
 - **Cue Color Modes:** Choose consistent **section colors** (all Labeled cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
-- Manually select length of songs to be skipped or turn off by typing 0
-- Pre-Filters songs to be skipped based on selected length of song.  Default is 10 min
-- Added Cuda detection and recommends batch size to use for scanning folders/files.  User can also increase at their own risk.
-- Smart VRAM / Hardware Auto-Detection Table
-- - NVIDIA CUDA GPU (torch.cuda.get_device_properties(0).total_memory):
-  - • ≥ 15 GB VRAM (e.g., RTX 3090 / 4080 / 4090 / A4000+): recommends 4
-  - • ≥ 9.5 GB VRAM (e.g., RTX 3060 12GB / 3080 10GB / 4070 12GB): recommends 2
-  - • < 9.5 GB VRAM (e.g., RTX 3070 Laptop 8GB / 3060 6GB / 4060 8GB): recommends 1 (avoids shared system RAM swapping!)
-  - • Apple Silicon (mps) or CPU: recommends 1 (or 2 if unified RAM ≥ 24 GB on Apple Silicon).
+ 
+### Performance & Scan Controls
+
+AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple Silicon MPS, or CPU thread count) at startup and fills in recommended defaults—while letting you adjust them anytime:
+
+- **Workers (`rec` auto-detected):** Controls how many tracks are processed in parallel across worker threads.
+  - **GPUs (CUDA / MPS):** Defaults to **`1`** worker so the GPU runs at full speed without thread contention or VRAM spikes (while a background thread pre-decodes the next track via FFmpeg).
+  - **High-Core CPUs (12+ threads):** Defaults to **`2`** workers so multi-core processors can analyze multiple tracks concurrently. Increasing this manually on multi-core desktops can improve throughput at the cost of higher RAM/CPU usage.
+- **Batch (`rec` auto-detected):** Controls how many tracks are grouped into a single neural network pass (`1` for ≤8 GB VRAM GPUs, `2` for 10–12 GB GPUs, `4` for 16 GB+ GPUs). Increasing above the recommended value may exceed GPU VRAM and slow down scans.
+- **Confidence (`strict` / `balanced` / `fast`):**
+  - **`strict`:** Full 8-model ensemble (`harmonix-all`), filtering out micro-segments shorter than 8 seconds for clean structural cues.
+  - **`balanced`:** Full 8-model ensemble (`harmonix-all`), keeping segments 4 seconds and longer.
+  - **`fast`:** Single-model pass (`harmonix-fold0`) with all detected segments for faster large-library scans.
+- **Max min (`0 = off`):** Automatically skips tracks longer than the specified duration (e.g., long DJ mixes or podcasts).
+
+
 - **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
 - **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
 
