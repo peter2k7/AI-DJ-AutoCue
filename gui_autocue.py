@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -29,6 +30,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 def get_compute_device():
+    threads = os.cpu_count() or 4
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         name = props.name
@@ -39,17 +41,17 @@ def get_compute_device():
             rec_batch = 2
         else:
             rec_batch = 1
-        return "cuda", f"NVIDIA CUDA GPU ({name}, {vram_gb:.1f} GB VRAM)", rec_batch
+        return "cuda", f"NVIDIA CUDA GPU ({name}, {vram_gb:.1f} GB VRAM)", rec_batch, 1
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps", "Apple Silicon GPU (MPS)", 1
-    threads = os.cpu_count() or 4
+        return "mps", "Apple Silicon GPU (MPS)", 1, 1
     try:
         torch.set_num_threads(threads)
     except Exception:
         pass
-    return "cpu", f"CPU ({threads} threads)", 1
+    rec_workers = 2 if threads >= 12 else 1
+    return "cpu", f"CPU ({threads} threads)", 1, rec_workers
 
-COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH = get_compute_device()
+COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
         bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
@@ -70,7 +72,11 @@ def find_ffmpeg():
 
 FFMPEG_BIN = find_ffmpeg()
 
-def _ffmpeg_load(uri, *args, **kwargs):
+_DECODE_CACHE = {}
+_DECODE_LOCK = threading.Lock()
+_PREFETCH_POOL = ThreadPoolExecutor(max_workers=2)
+
+def _raw_ffmpeg_decode(uri):
     sr = 44100
     si = subprocess.STARTUPINFO() if os.name == "nt" else None
     if si:
@@ -83,8 +89,67 @@ def _ffmpeg_load(uri, *args, **kwargs):
     audio = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).T.copy()
     return torch.from_numpy(audio), sr
 
+def prefetch_audio(uri):
+    key = os.path.abspath(str(uri))
+    with _DECODE_LOCK:
+        if key not in _DECODE_CACHE:
+            _DECODE_CACHE[key] = _PREFETCH_POOL.submit(_raw_ffmpeg_decode, key)
+
+def _ffmpeg_load(uri, *args, **kwargs):
+    key = os.path.abspath(str(uri))
+    with _DECODE_LOCK:
+        fut = _DECODE_CACHE.pop(key, None)
+    if fut is not None:
+        return fut.result()
+    return _raw_ffmpeg_decode(key)
+
 torchaudio.load = _ffmpeg_load
 
+import allin1_infer.postprocessing as _ai_pp
+import allin1_infer.postprocessing.metrical as _ai_pp_met
+import allin1_infer.postprocessing.tempo as _ai_pp_tmp
+import allin1_infer.models.allinone as _ai_m_all
+import allin1_infer.models as _ai_models
+import allin1_infer.models.loaders as _ai_loaders
+import allin1_infer.analyze as _ai_analyze_mod
+
+def _fast_skip_metrical(logits, cfg):
+    return {"beats": [], "downbeats": [], "beat_positions": []}
+
+def _fast_skip_tempo(beats):
+    return None
+
+_ai_pp.postprocess_metrical_structure = _fast_skip_metrical
+_ai_pp_met.postprocess_metrical_structure = _fast_skip_metrical
+_ai_m_all.postprocess_metrical_structure = _fast_skip_metrical
+_ai_pp.estimate_tempo_from_beats = _fast_skip_tempo
+_ai_pp_tmp.estimate_tempo_from_beats = _fast_skip_tempo
+if hasattr(_ai_m_all, "estimate_tempo_from_beats"):
+    _ai_m_all.estimate_tempo_from_beats = _fast_skip_tempo
+
+_MODEL_CACHE = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+_ORIG_LOAD_PRETRAINED = _ai_models.load_pretrained_model
+
+def _cached_load_pretrained_model(model_name=None, cache_dir=None, device=None):
+    key = (model_name, str(cache_dir), str(device))
+    with _MODEL_CACHE_LOCK:
+        if key in _MODEL_CACHE:
+            return _MODEL_CACHE[key]
+        try:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            mdl = _ORIG_LOAD_PRETRAINED(model_name=model_name, cache_dir=cache_dir, device=device)
+        except Exception:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+            mdl = _ORIG_LOAD_PRETRAINED(model_name=model_name, cache_dir=cache_dir, device=device)
+            os.environ["HF_HUB_OFFLINE"] = "1"
+        _MODEL_CACHE[key] = mdl
+        return mdl
+
+_ai_models.load_pretrained_model = _cached_load_pretrained_model
+_ai_loaders.load_pretrained_model = _cached_load_pretrained_model
+if hasattr(_ai_analyze_mod, "load_pretrained_model"):
+    _ai_analyze_mod.load_pretrained_model = _cached_load_pretrained_model
 DEFAULT_CUE_STYLES = {
     "trim":    ["Trim",    "#FFFFFF"],
     "intro":   ["Intro",   "#00FF66"],
@@ -98,6 +163,7 @@ DEFAULT_CUE_STYLES = {
 }
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
+
 def load_config():
     cfg = {"hf_token": os.environ.get("HF_TOKEN", ""), "cues": {}}
     if os.path.exists(CONFIG_PATH):
@@ -105,7 +171,7 @@ def load_config():
             data = json.load(open(CONFIG_PATH, "r", encoding="utf-8"))
             cfg["hf_token"] = data.get("hf_token", cfg["hf_token"]).strip()
             cfg["cues"] = data.get("cues", {})
-            for opt_key in ("confidence", "color_mode", "max_minutes", "batch_size"):
+            for opt_key in ("confidence", "color_mode", "max_minutes", "batch_size", "num_workers"):
                 if opt_key in data:
                     cfg[opt_key] = data[opt_key]
         except Exception:
@@ -332,6 +398,20 @@ def inject_xml(xml_text, raw_fp, pois):
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
 
+def estimate_scan_stats(total_tracks, profile):
+    if COMPUTE_DEVICE == "cuda":
+        sec_per_track = 24.0 if profile == "fast" else 28.0
+    elif COMPUTE_DEVICE == "mps":
+        sec_per_track = 22.0 if profile == "fast" else 26.0
+    else:
+        cores = os.cpu_count() or 4
+        sec_per_track = max(25.0, 120.0 / max(1, cores // 2))
+    total_sec = int(round(total_tracks * sec_per_track))
+    hrs, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    eta_str = f"{hrs}h {mins}m" if hrs > 0 else (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
+    return sec_per_track, eta_str
+
 PAD_SLOT_COLORS = [
     "#FFFFFF", "#00FF66", "#FFAA00", "#00FF66",
     "#FFAA00", "#FF8800", "#FFAA00", "#00BFFF",
@@ -399,7 +479,7 @@ class AutoCueApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AI DJ Auto-Cue (VirtualDJ, Serato & rekordbox)")
-        self.root.geometry("690x610")
+        self.root.geometry("720x610")
         self.root.configure(bg="#18181b")
         self.stop_event = threading.Event()
         self.cfg = load_config()
@@ -442,18 +522,22 @@ class AutoCueApp:
 
         cf = ttk.Frame(main)
         cf.pack(fill="x", pady=(2, 6))
-        ttk.Label(cf, text="Confidence:").pack(side="left", padx=(0, 5))
+        ttk.Label(cf, text="Confidence:").pack(side="left", padx=(0, 4))
         self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "strict"))
-        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast"], state="readonly", width=10)
+        conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast"], state="readonly", width=9)
         conf_cb.pack(side="left")
 
-        ttk.Label(cf, text="Max min (0=off):").pack(side="left", padx=(12, 5))
+        ttk.Label(cf, text="Max min (0=off):").pack(side="left", padx=(10, 4))
         self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 15)))
         ttk.Entry(cf, textvariable=self.max_min_var, width=5).pack(side="left")
 
-        ttk.Label(cf, text=f"Batch size (rec {RECOMMENDED_BATCH}):").pack(side="left", padx=(12, 5))
+        ttk.Label(cf, text=f"Batch (rec {RECOMMENDED_BATCH}):").pack(side="left", padx=(10, 4))
         self.batch_var = tk.StringVar(value=str(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
-        ttk.Entry(cf, textvariable=self.batch_var, width=4).pack(side="left")
+        ttk.Entry(cf, textvariable=self.batch_var, width=3).pack(side="left")
+
+        ttk.Label(cf, text=f"Workers (rec {RECOMMENDED_WORKERS}):").pack(side="left", padx=(10, 4))
+        self.workers_var = tk.StringVar(value=str(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
+        ttk.Entry(cf, textvariable=self.workers_var, width=3).pack(side="left")
 
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
@@ -500,7 +584,6 @@ class AutoCueApp:
         self.prog.pack(fill="x", pady=6)
         self.logbox = tk.Text(main, height=10, bg="#09090b", fg="#a1a1aa", font=("Consolas", 9), relief="flat")
         self.logbox.pack(fill="both", expand=True)
-
     def refresh_preview_bar(self):
         sample_keys = ["trim", "verse", "chorus", "verse", "chorus", "buildup", "chorus", "outro"]
         mode = self.color_mode_var.get()
@@ -536,7 +619,7 @@ class AutoCueApp:
     def request_stop(self):
         self.stop_event.set()
         self.xbtn.config(state="disabled")
-        self.log(f"Stop requested — finishing active batch (up to {self.batch_var.get()} track(s)), then stopping...")
+        self.log("Stop requested — finishing active track(s), then stopping...")
 
     def start(self):
         t = self.path_var.get().strip()
@@ -553,27 +636,45 @@ class AutoCueApp:
         except ValueError:
             b_size = RECOMMENDED_BATCH
         self.batch_var.set(str(b_size))
+        try:
+            n_workers = max(1, min(8, int(self.workers_var.get().strip() or RECOMMENDED_WORKERS)))
+        except ValueError:
+            n_workers = RECOMMENDED_WORKERS
+        self.workers_var.set(str(n_workers))
+
         self.cfg["hf_token"] = self.hf_var.get().strip()
         self.cfg["confidence"] = self.conf_var.get()
         self.cfg["color_mode"] = self.color_mode_var.get()
         self.cfg["max_minutes"] = max_m
         self.cfg["batch_size"] = b_size
+        self.cfg["num_workers"] = n_workers
         save_config(self.cfg)
         self.stop_event.clear()
         self.sbtn.config(state="disabled")
         self.xbtn.config(state="normal")
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
-    def _run_batch_inference(self, paths):
-        with torch.inference_mode():
-            if COMPUTE_DEVICE == "cuda":
-                with torch.amp.autocast("cuda"):
-                    return allin1_infer.analyze(paths, device=COMPUTE_DEVICE)
-            return allin1_infer.analyze(paths, device=COMPUTE_DEVICE)
 
+    def _run_batch_inference(self, paths, stem_provider):
+        profile = self.conf_var.get()
+        model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
+        with torch.inference_mode():
+            return allin1_infer.analyze(
+                paths,
+                model=model_name,
+                device=COMPUTE_DEVICE,
+                stem_provider=stem_provider,
+                multiprocess=False,
+            )
     def worker(self, target):
         batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
-        self.log(f"Hardware: {COMPUTE_LABEL} | Batch size: {batch_size} (recommended: {RECOMMENDED_BATCH})")
+        num_workers = max(1, int(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
+        profile = self.conf_var.get()
+        model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
+        self.log(
+            f"Hardware: {COMPUTE_LABEL} | Batch: {batch_size} (rec {RECOMMENDED_BATCH}) | "
+            f"Workers: {num_workers} (rec {RECOMMENDED_WORKERS}) | Model: {model_name}"
+        )
         exts = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a")
         all_files = [target] if os.path.isfile(target) else [
             os.path.join(r, f) for r, _, fs in os.walk(target) for f in fs if f.lower().endswith(exts)
@@ -615,88 +716,148 @@ class AutoCueApp:
 
         total = len(queue)
         self.root.after(0, lambda: self.prog.config(maximum=max(1, total), value=0))
+        if total == 0:
+            self.log("Nothing new to scan!")
+            self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled")))
+            return
+
+        est_sec, eta_str = estimate_scan_stats(total, profile)
+        self.log(f"Estimated speed: ~{est_sec:.0f}s/track | Est. total time for {total} track(s): ~{eta_str}")
+        self.log("Loading Demucs + All-In-One models into memory once...")
+        stem_provider = allin1_infer.DemucsProvider(
+            model_name="htdemucs",
+            device=COMPUTE_DEVICE,
+            demucs_overlap=0.1,
+            demucs_fp16=(COMPUTE_DEVICE == "cuda"),
+        )
+
         batch_start = time.perf_counter()
         processed = 0
+        unsaved_vdj = 0
+        use_slot_colors = (self.color_mode_var.get() == "slot")
+        io_lock = threading.Lock()
+        gpu_lock = threading.Lock()
 
-        for start_idx in range(0, total, batch_size):
-            if self.stop_event.is_set():
-                self.log("Stopped by user.")
-                break
+        def _process_results(chunk, results, elapsed):
+            nonlocal processed, unsaved_vdj, xml_text
+            per_track = elapsed / max(1, len(chunk))
+            with io_lock:
+                for (fp, ent, meta), res in zip(chunk, results):
+                    processed += 1
+                    if isinstance(res, Exception):
+                        self.log(f"  -> Error ({os.path.basename(fp)}): {res}")
+                        self.root.after(0, lambda v=processed: self.prog.config(value=v))
+                        continue
 
-            chunk = queue[start_idx:start_idx + batch_size]
-            chunk_paths = [item[0] for item in chunk]
-            chunk_t0 = time.perf_counter()
-            self.log(f"[{start_idx + 1}-{start_idx + len(chunk)}/{total}] Analyzing {len(chunk)} track(s)...")
+                    cues = refine_labels(res.segments, self.cfg["cues"], profile)
+                    if not cues:
+                        self.root.after(0, lambda v=processed: self.prog.config(value=v))
+                        continue
 
-            try:
-                results = self._run_batch_inference(chunk_paths)
-                if not isinstance(results, list):
-                    results = [results]
-            except Exception:
-                results = []
-                for p in chunk_paths:
-                    try:
-                        results.append(self._run_batch_inference([p])[0])
-                    except Exception as e:
-                        results.append(e)
+                    snapped_cues = [
+                        (
+                            p if (ent is None or n == self.cfg["cues"]["trim"][0]) else snap_grid(p, ent[1]),
+                            n,
+                            PAD_SLOT_COLORS[idx] if use_slot_colors else c,
+                        )
+                        for idx, (p, n, c) in enumerate(cues[:8])
+                    ]
 
-            if self.stop_event.is_set():
-                self.log("Stopped by user (discarded partial batch).")
-                break
+                    if self.ser_var.get() and fp.lower().endswith((".mp3", ".flac", ".aif", ".aiff")):
+                        try:
+                            write_serato_cues(fp, snapped_cues)
+                        except Exception as e:
+                            self.log(f"  -> Serato tag error ({os.path.basename(fp)}): {e}")
 
-            vdj_dirty = False
-            use_slot_colors = (self.color_mode_var.get() == "slot")
-            for (fp, ent, meta), res in zip(chunk, results):
-                processed += 1
-                if isinstance(res, Exception):
-                    self.log(f"  -> Error ({os.path.basename(fp)}): {res}")
-                    continue
+                    if self.vdj_var.get() and ent:
+                        xml_text, ok = inject_xml(xml_text, ent[0], snapped_cues)
+                        if ok:
+                            unsaved_vdj += 1
 
-                cues = refine_labels(res.segments, self.cfg["cues"], self.conf_var.get())
-                if not cues:
-                    continue
+                    if self.rbx_var.get():
+                        rbx_tracks.append({
+                            "filepath": fp,
+                            "title": meta["title"],
+                            "artist": meta["artist"],
+                            "duration": meta["duration"],
+                            "bpm": meta["bpm"],
+                            "grid_anchor": meta["grid_anchor"],
+                            "cues": snapped_cues,
+                        })
 
-                snapped_cues = [
-                    (
-                        p if (ent is None or n == self.cfg["cues"]["trim"][0]) else snap_grid(p, ent[1]),
-                        n,
-                        PAD_SLOT_COLORS[idx] if use_slot_colors else c,
+                    avg_speed = (time.perf_counter() - batch_start) / max(1, processed)
+                    self.log(
+                        f"  -> [{processed}/{total}] {os.path.basename(fp)} "
+                        f"({per_track:.1f}s | avg {avg_speed:.1f}s/track): {[c[1] for c in snapped_cues]}"
                     )
-                    for idx, (p, n, c) in enumerate(cues[:8])
-                ]
+                    self.root.after(0, lambda v=processed: self.prog.config(value=v))
 
-                if self.ser_var.get() and fp.lower().endswith((".mp3", ".flac", ".aif", ".aiff")):
+        def _analyze_chunk(chunk):
+            if self.stop_event.is_set():
+                return chunk, None, 0.0
+            t0 = time.perf_counter()
+            paths = [item[0] for item in chunk]
+            try:
+                with gpu_lock:
+                    res = self._run_batch_inference(paths, stem_provider)
+                if not isinstance(res, list):
+                    res = [res]
+            except Exception:
+                res = []
+                for p in paths:
                     try:
-                        write_serato_cues(fp, snapped_cues)
+                        with gpu_lock:
+                            res.append(self._run_batch_inference([p], stem_provider)[0])
                     except Exception as e:
-                        self.log(f"  -> Serato tag error ({os.path.basename(fp)}): {e}")
+                        res.append(e)
+            return chunk, res, time.perf_counter() - t0
 
-                if self.vdj_var.get() and ent:
-                    xml_text, ok = inject_xml(xml_text, ent[0], snapped_cues)
-                    if ok:
-                        vdj_dirty = True
+        chunks = [queue[i:i + batch_size] for i in range(0, total, batch_size)]
+        if num_workers == 1:
+            for c_idx, chunk in enumerate(chunks):
+                if self.stop_event.is_set():
+                    self.log("Stopped by user.")
+                    break
+                if c_idx + 1 < len(chunks):
+                    for nxt_fp, _, _ in chunks[c_idx + 1]:
+                        prefetch_audio(nxt_fp)
+                self.log(f"[{processed + 1}-{processed + len(chunk)}/{total}] Analyzing {len(chunk)} track(s)...")
+                _, results, elapsed = _analyze_chunk(chunk)
+                if self.stop_event.is_set() or results is None:
+                    self.log("Stopped by user.")
+                    break
+                _process_results(chunk, results, elapsed)
+                if unsaved_vdj >= 10 or (c_idx + 1) >= len(chunks):
+                    if unsaved_vdj > 0 and db_path:
+                        with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                            f.write(xml_text)
+                        unsaved_vdj = 0
+        else:
+            window_size = num_workers * 2
+            with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                for w_start in range(0, len(chunks), window_size):
+                    if self.stop_event.is_set():
+                        self.log("Stopped by user.")
+                        break
+                    win_chunks = chunks[w_start:w_start + window_size]
+                    futures = [pool.submit(_analyze_chunk, ch) for ch in win_chunks]
+                    for fut in futures:
+                        ch, results, elapsed = fut.result()
+                        if results is None:
+                            continue
+                        _process_results(ch, results, elapsed)
+                    if unsaved_vdj >= 10 or (w_start + window_size) >= len(chunks):
+                        if unsaved_vdj > 0 and db_path:
+                            with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                                f.write(xml_text)
+                            unsaved_vdj = 0
 
-                if self.rbx_var.get():
-                    rbx_tracks.append({
-                        "filepath": fp,
-                        "title": meta["title"],
-                        "artist": meta["artist"],
-                        "duration": meta["duration"],
-                        "bpm": meta["bpm"],
-                        "grid_anchor": meta["grid_anchor"],
-                        "cues": snapped_cues,
-                    })
+        if unsaved_vdj > 0 and db_path:
+            with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                f.write(xml_text)
 
-                self.log(f"  -> {os.path.basename(fp)}: {[c[1] for c in snapped_cues]}")
-
-            if vdj_dirty and db_path:
-                with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-                    f.write(xml_text)
-
-            chunk_elapsed = time.perf_counter() - chunk_t0
-            per_track = chunk_elapsed / max(1, len(chunk))
-            self.log(f"  Completed in {chunk_elapsed:.1f}s ({per_track:.1f}s/track)")
-            self.root.after(0, lambda v=processed: self.prog.config(value=v))
+        with _DECODE_LOCK:
+            _DECODE_CACHE.clear()
 
         if self.rbx_var.get() and rbx_tracks:
             out_dir = os.path.dirname(target) if os.path.isfile(target) else target
@@ -706,7 +867,8 @@ class AutoCueApp:
 
         if not self.stop_event.is_set():
             total_elapsed = time.perf_counter() - batch_start
-            self.log(f"Done! Processed {processed} track(s) in {total_elapsed:.1f}s")
+            avg_speed = total_elapsed / max(1, processed)
+            self.log(f"Done! Processed {processed} track(s) in {total_elapsed:.1f}s ({avg_speed:.1f}s/track)")
         self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled")))
 
 if __name__ == "__main__":
