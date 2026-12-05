@@ -328,11 +328,25 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     ])
     with open(xml_out_path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(lines))
-def export_all_stems(filepath, stem_provider, make_vdj=True, make_mp3=False, device="cuda", overwrite=False):
+_DEMUCS_STEM_MODEL = {"model": None}
+
+def _get_demucs_stem_model(device="cuda"):
+    if _DEMUCS_STEM_MODEL["model"] is not None:
+        return _DEMUCS_STEM_MODEL["model"]
+    from demucs_infer.pretrained import get_model
+    dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+    mdl = get_model("htdemucs")
+    mdl.to(dev)
+    mdl.eval()
+    _DEMUCS_STEM_MODEL["model"] = mdl
+    return mdl
+
+def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False, device="cuda", overwrite=False):
     vdj_out = filepath + ".vdjstems"
     track_dir = os.path.dirname(os.path.abspath(filepath))
-    track_stem_name = os.path.splitext(os.path.basename(filepath))[0].rstrip(" .") or "Track".rstrip(" .") or "Track"
+    track_stem_name = os.path.splitext(os.path.basename(filepath))[0].rstrip(" .") or "Track"
     mp3_dir = os.path.join(track_dir, "Stems", track_stem_name)
+
     need_vdj = make_vdj and (overwrite or not os.path.exists(vdj_out))
     need_mp3 = make_mp3 and (overwrite or not os.path.exists(os.path.join(mp3_dir, "vocals.mp3")))
     if not need_vdj and not need_mp3:
@@ -345,18 +359,16 @@ def export_all_stems(filepath, stem_provider, make_vdj=True, make_mp3=False, dev
         wav = wav.repeat(2, 1)
 
     with torch.inference_mode():
-        sep = stem_provider.separate_tensor(wav, sr) if hasattr(stem_provider, "separate_tensor") else None
-        if sep is None:
-            from demucs.apply import apply_model
-            mdl = stem_provider.model
-            dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
-            mix = wav.unsqueeze(0).to(dev)
-            ref = mix.mean(0)
-            mix_norm = (mix - ref.mean()) / (ref.std() + 1e-8)
-            sources = apply_model(mdl, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
-            sources = sources * (ref.std() + 1e-8) + ref.mean()
-            src_names = list(mdl.sources)
-            sep = {name: sources[i].cpu() for i, name in enumerate(src_names)}
+        from demucs_infer.apply import apply_model
+        mdl = _get_demucs_stem_model(device)
+        dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+        mix = wav.unsqueeze(0).to(dev)
+        ref = mix.mean(0)
+        mix_norm = (mix - ref.mean()) / (ref.std() + 1e-8)
+        sources = apply_model(mdl, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
+        sources = sources * (ref.std() + 1e-8) + ref.mean()
+        src_names = list(mdl.sources)
+        sep = {name: sources[i].cpu() for i, name in enumerate(src_names)}
 
         vocals = sep["vocals"].cpu()
         other = sep["other"].cpu()
@@ -365,7 +377,6 @@ def export_all_stems(filepath, stem_provider, make_vdj=True, make_mp3=False, dev
 
         hihat, kick = None, None
         if need_vdj:
-            dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
             d = drums.to(dev)
             n_fft = 2048
             hop = 512
@@ -406,7 +417,7 @@ def export_all_stems(filepath, stem_provider, make_vdj=True, make_mp3=False, dev
 
         if need_mp3:
             os.makedirs(mp3_dir, exist_ok=True)
-            for name, tensor in (("vocals", vocals), ("drums", drums), ("bass", bass), ("other", other)):
+            for name, tensor in (("vocals", vocals), ("drums", drums), ("bass", bass), ("melody", other)):
                 raw_p = os.path.join(tmp_dir, f"mp3_{name}.f32")
                 tensor.clamp(-1.0, 1.0).cpu().numpy().T.astype(np.float32).tofile(raw_p)
                 mp3_out = os.path.join(mp3_dir, f"{name}.mp3")
@@ -421,6 +432,7 @@ def export_all_stems(filepath, stem_provider, make_vdj=True, make_mp3=False, dev
         return "+".join(done_tags)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
 def get_audio_meta(filepath, vdj_entry=None):
     meta = {"duration": 0.0, "bpm": 0.0, "grid_anchor": None, "title": "", "artist": ""}
     if vdj_entry is not None:
@@ -595,7 +607,10 @@ def _get_turbo_cuenet(device="cpu"):
     if _TURBO_NET_CACHE["loaded"]:
         return _TURBO_NET_CACHE["model"], _TURBO_NET_CACHE["classes"]
     _TURBO_NET_CACHE["loaded"] = True
-    weights_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "turbo_cuenet.pt")
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.argv[0])))
+    weights_path = os.path.join(base_dir, "turbo_cuenet.pt")
+    if not os.path.exists(weights_path):
+        weights_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "turbo_cuenet.pt")
     if not os.path.exists(weights_path):
         return None, None
     try:
@@ -1124,12 +1139,15 @@ class AutoCueApp:
     def request_stop(self):
         self.stop_event.set()
         self.xbtn.config(state="disabled")
-        self.log("Stop requested â€” finishing active track(s) and flushing database...")
+        self.log("Stop requested - finishing active track(s) and flushing database...")
 
     def start(self):
         t = self.path_var.get().strip()
         if not t or not os.path.exists(t):
             messagebox.showerror("Error", "Select a valid file or folder first.")
+            return
+        if not (self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get() or self.stems_var.get() or self.mp3_stems_var.get()):
+            messagebox.showerror("Error", "Select at least one Cue export or Stem export option.")
             return
         try:
             max_m = max(0.0, float(self.max_min_var.get().strip() or 0))
@@ -1163,6 +1181,9 @@ class AutoCueApp:
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
 
     def _run_batch_inference(self, paths, stem_provider, metas=None):
+        do_cues = bool(self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get())
+        if not do_cues:
+            return [(None, None) for _ in paths]
         profile = self.conf_var.get()
         if profile == "turbo":
             metas = metas or [{} for _ in paths]
@@ -1173,17 +1194,25 @@ class AutoCueApp:
             if not isinstance(res, list):
                 res = [res]
             return [(r, None) for r in res]
+
     def worker(self, target):
         batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
         num_workers = max(1, int(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
         profile = self.conf_var.get()
+        do_cues = bool(self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get())
         do_vdj_stems = bool(self.stems_var.get())
         do_mp3_stems = bool(self.mp3_stems_var.get())
         do_any_stems = do_vdj_stems or do_mp3_stems
-        has_cuenet = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "turbo_cuenet.pt"))
-        model_name = ("turbo-cuenet" if has_cuenet else "turbo-spectral") if profile == "turbo" else ("harmonix-fold0" if profile == "fast" else "harmonix-all")
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.argv[0])))
+        has_cuenet = os.path.exists(os.path.join(base_dir, "turbo_cuenet.pt")) or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "turbo_cuenet.pt"))
+        if not do_cues:
+            model_name = "stems-only (htdemucs)"
+        elif profile == "turbo":
+            model_name = "turbo-cuenet" if has_cuenet else "turbo-spectral"
+        else:
+            model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
         stem_tag = (" + .vdjstems" if do_vdj_stems else "") + (" + 4xMP3" if do_mp3_stems else "")
-        self.log(f"Hardware: {COMPUTE_LABEL} | Batch: {batch_size} (rec {RECOMMENDED_BATCH}) | Workers: {num_workers} (rec {RECOMMENDED_WORKERS}) | Model: {model_name}{stem_tag}")
+        self.log(f"Hardware: {COMPUTE_LABEL} | Batch: {batch_size} (rec {RECOMMENDED_BATCH}) | Workers: {num_workers} (rec {RECOMMENDED_WORKERS}) | Mode: {model_name}{stem_tag}")
         exts = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a")
         if os.path.isfile(target):
             all_files = [target]
@@ -1194,7 +1223,6 @@ class AutoCueApp:
                 for f in fs:
                     if f.lower().endswith(exts):
                         all_files.append(os.path.join(r, f))
-
         db_path = get_db_path(target) if self.vdj_var.get() else None
         xml_text, lookup = "", {}
         rbx_tracks = []
@@ -1214,41 +1242,49 @@ class AutoCueApp:
         max_min = float(self.cfg.get("max_minutes", 15))
         max_sec = max_min * 60.0
         queue = []
-        skipped_cues, skipped_long = 0, 0
+        skipped_done, skipped_long = 0, 0
         for fp in all_files:
             ent = lookup.get(os.path.normcase(os.path.abspath(fp)))
             has_vdj_cues = bool(ent and any(p.get("Type") == "cue" for p in ent[1].findall("Poi")))
+            stem_folder_name = os.path.splitext(os.path.basename(fp))[0].rstrip(" .") or "Track"
             vdj_stem_ok = (not do_vdj_stems) or os.path.exists(fp + ".vdjstems")
-            mp3_stem_ok = (not do_mp3_stems) or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(fp)), "Stems", os.path.splitext(os.path.basename(fp))[0].rstrip(" .") or "Track".rstrip(" .") or "Track", "vocals.mp3"))
-            if not self.ovr_var.get() and self.vdj_var.get() and ent and not self.ser_var.get() and not self.rbx_var.get():
-                if has_vdj_cues and vdj_stem_ok and mp3_stem_ok:
-                    skipped_cues += 1
+            mp3_stem_ok = (not do_mp3_stems) or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(fp)), "Stems", stem_folder_name, "vocals.mp3"))
+            if not self.ovr_var.get():
+                if not do_cues and do_any_stems and vdj_stem_ok and mp3_stem_ok:
+                    skipped_done += 1
                     continue
+                if self.vdj_var.get() and ent and not self.ser_var.get() and not self.rbx_var.get():
+                    if has_vdj_cues and vdj_stem_ok and mp3_stem_ok:
+                        skipped_done += 1
+                        continue
             meta = get_audio_meta(fp, ent)
             if max_sec > 0 and meta["duration"] > max_sec:
                 skipped_long += 1
                 continue
             queue.append((fp, ent, meta))
 
-        if skipped_cues or skipped_long:
-            self.log(f"Pre-filtered {len(all_files)} files -> {len(queue)} to scan ({skipped_cues} already done, {skipped_long} >{max_min:g} min)")
+        if skipped_done or skipped_long:
+            self.log(f"Pre-filtered {len(all_files)} files -> {len(queue)} to process ({skipped_done} already done, {skipped_long} >{max_min:g} min)")
 
         total = len(queue)
         self.root.after(0, lambda: self.prog.config(maximum=max(1, total), value=0))
         if total == 0:
-            self.log("Nothing new to scan!")
+            self.log("Nothing new to process!")
             self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled")))
             return
 
-        est_sec, eta_str = estimate_scan_stats(total, profile)
-        if do_any_stems and profile == "turbo":
+        est_sec, eta_str = estimate_scan_stats(total, profile if do_cues else "fast")
+        if do_any_stems and do_cues and profile == "turbo":
             est_sec += 8.0
             eta_str = estimate_scan_stats(total, "fast")[1]
         self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
         stem_provider = None
-        if profile != "turbo" or do_any_stems:
+        if do_cues and profile != "turbo":
             self.log("Loading Demucs + AI models into memory once...")
             stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=COMPUTE_DEVICE, demucs_overlap=0.1, demucs_fp16=(COMPUTE_DEVICE == "cuda"))
+        if do_any_stems:
+            self.log("Loading htdemucs stem separation model into memory once...")
+            _get_demucs_stem_model(COMPUTE_DEVICE)
 
         batch_start = time.perf_counter()
         processed = 0
@@ -1269,7 +1305,7 @@ class AutoCueApp:
                         continue
 
                     res, audio_cache = item_res
-                    cues = refine_labels(res.segments, self.cfg["cues"], profile)
+                    cues = refine_labels(res.segments, self.cfg["cues"], profile) if (do_cues and res is not None) else []
                     snapped_cues = [
                         (
                             p if (ent is None or n == trim_label) else snap_grid(p, ent[1], n, trim_label, audio_cache),
@@ -1280,7 +1316,7 @@ class AutoCueApp:
                     ] if cues else []
 
                     stem_note = ""
-                    if do_any_stems and stem_provider is not None:
+                    if do_any_stems:
                         try:
                             with gpu_lock:
                                 st_status = export_all_stems(fp, stem_provider, make_vdj=do_vdj_stems, make_mp3=do_mp3_stems, device=COMPUTE_DEVICE, overwrite=bool(self.ovr_var.get()))
@@ -1312,9 +1348,10 @@ class AutoCueApp:
                             })
 
                     avg_speed = (time.perf_counter() - batch_start) / max(1, processed)
+                    cue_summary = f": {[c[1] for c in snapped_cues]}" if do_cues else ""
                     self.log(
                         f"  -> [{processed}/{total}] {os.path.basename(fp)} "
-                        f"({per_track:.1f}s | avg {avg_speed:.1f}s/track): {[c[1] for c in snapped_cues]}{stem_note}"
+                        f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
                     self.root.after(0, lambda v=processed: self.prog.config(value=v))
 
@@ -1346,7 +1383,7 @@ class AutoCueApp:
                 if c_idx + 1 < len(chunks):
                     for nxt_fp, _, _ in chunks[c_idx + 1]:
                         prefetch_audio(nxt_fp)
-                self.log(f"[{processed + 1}-{processed + len(chunk)}/{total}] Analyzing {len(chunk)} track(s)...")
+                self.log(f"[{processed + 1}-{processed + len(chunk)}/{total}] Processing {len(chunk)} track(s)...")
                 _, results, elapsed = _analyze_chunk(chunk)
                 if self.stop_event.is_set() or results is None:
                     self.log("Stopped by user.")
@@ -1401,5 +1438,4 @@ if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
-
 
