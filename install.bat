@@ -21,26 +21,26 @@ echo [2/4] Creating short virtual environment at C:\vdj-ai...
 python -m venv C:\vdj-ai
 
 echo.
-echo [3/4] Checking for NVIDIA GPU and installing PyTorch + AI packages...
+echo [3/4] Detecting GPU (NVIDIA CUDA / AMD Radeon / Intel Arc) and installing AI packages...
 C:\vdj-ai\Scripts\python.exe -m pip install --upgrade pip
 
 where nvidia-smi >nul 2>nul
 if %errorlevel% equ 0 (
-    echo   -> NVIDIA GPU detected! Installing CUDA-accelerated PyTorch...
+    echo   -^> NVIDIA GPU detected! Installing CUDA-accelerated PyTorch...
     C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio --index-url https://pytorch.org
 ) else (
-    echo   -> No NVIDIA GPU detected. Installing standard CPU PyTorch...
-    C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio
+    echo   -^> Checking for AMD Radeon / Intel Arc GPU (DirectML) or CPU...
+    C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio torch-directml
 )
 
-C:\vdj-ai\Scripts\python.exe -m pip install all-in-one-infer mutagen
+C:\vdj-ai\Scripts\python.exe -m pip install all-in-one-infer mutagen numpy scipy
 
 echo.
 echo [4/4] Copying app files to C:\vdj-ai...
 copy /Y "%~dp0gui_autocue.py" "C:\vdj-ai\gui_autocue.py" >nul
 copy /Y "%~dp0run.bat" "C:\vdj-ai\run.bat" >nul
-copy /Y "%~dp0gui_autocue.py" "C:\vdj-ai\gui_autocue.py" >nul
-copy /Y "%~dp0run.bat" "C:\vdj-ai\run.bat" >nul
+if exist "%~dp0train_turbo_model.py" copy /Y "%~dp0train_turbo_model.py" "C:\vdj-ai\train_turbo_model.py" >nul
+if exist "%~dp0turbo_cuenet.pt" copy /Y "%~dp0turbo_cuenet.pt" "C:\vdj-ai\turbo_cuenet.pt" >nul
 
 echo.
 echo ============================================
