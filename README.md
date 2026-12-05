@@ -1,6 +1,7 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v1.3.4
+# AI DJ Auto-Cue (VirtualDJ & Serato) v1.3.5
 
-<img width="860" height="822" alt="image" src="https://github.com/user-attachments/assets/3245c262-cea5-4b6e-b993-6375ad5257b0" />
+<img width="722" height="825" alt="image" src="https://github.com/user-attachments/assets/f87e5b0b-9fbe-4017-b90a-5f560f561c3e" />
+
 
 
 
@@ -42,6 +43,8 @@ Please visit their links to review their licensing terms.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
 - **Confidence Profiles:** Choose `fast`, `balanced`, or `strict` confidence behavior to control how aggressively verse/chorus corrections are applied.
 - **Cue Color Modes:** Choose consistent **section colors** (all Labeled cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
+- **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
+- **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
  
 ### Performance & Scan Controls
 
@@ -51,15 +54,27 @@ AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple 
   - **GPUs (CUDA / MPS):** Defaults to **`1`** worker so the GPU runs at full speed without thread contention or VRAM spikes (while a background thread pre-decodes the next track via FFmpeg).
   - **High-Core CPUs (12+ threads):** Defaults to **`2`** workers so multi-core processors can analyze multiple tracks concurrently. Increasing this manually on multi-core desktops can improve throughput at the cost of higher RAM/CPU usage.
 - **Batch (`rec` auto-detected):** Controls how many tracks are grouped into a single neural network pass (`1` for ≤8 GB VRAM GPUs, `2` for 10–12 GB GPUs, `4` for 16 GB+ GPUs). Increasing above the recommended value may exceed GPU VRAM and slow down scans.
-- **Confidence (`strict` / `balanced` / `fast`):**
+- **Confidence (`strict` / `balanced` / `fast` / `turbo`):**  
   - **`strict`:** Full 8-model ensemble (`harmonix-all`), filtering out micro-segments shorter than 8 seconds for clean structural cues.
   - **`balanced`:** Full 8-model ensemble (`harmonix-all`), keeping segments 4 seconds and longer.
   - **`fast`:** Single-model pass (`harmonix-fold0`) with all detected segments for faster large-library scans.
+  - **`turbo`:** Single-model pass (`turbo-spectral`) skips heavy stem seperation for faster large-library scans.
 - **Max min (`0 = off`):** Automatically skips tracks longer than the specified duration (e.g., long DJ mixes or podcasts).
+  
+- ### Analysis Engines & Confidence Profiles
+
+Choose between deep-learning neural structure analysis or ultra-fast GPU spectral novelty detection directly from the **Confidence** dropdown:
+
+- **`turbo` (~0.5s – 1.5s per track):** Ultra-fast pure-PyTorch GPU/CPU spectral novelty and sub-bass energy detector. Skips heavy stem separation to scan thousands of tracks in minutes while locking `Intro`, `Buildup`, `Drop`, `Break`, `Chorus`, and `Outro` cues onto 4-bar DJ phrase boundaries and sub-bass kick entries.
+- **`fast` (~20s – 25s per track):** Single-model deep-learning pass (`harmonix-fold0`) using Demucs 4-stem separation + All-In-One structure detection, keeping all detected structural transitions.
+- **`balanced` (~25s – 60s per track):** Full 8-model deep-learning ensemble (`harmonix-all`), filtering out micro-transitions shorter than 4 seconds for clean mix points.
+- **`strict` (~25s – 90s per track):** Full 8-model deep-learning ensemble (`harmonix-all`), filtering out transitions shorter than 8 seconds so only major song sections (`Intro`, `Verse`, `Buildup`, `Drop`, `Chorus`, `Outro`) are tagged.
+
+> **Tip:** All modes automatically snap cue points to your VirtualDJ beatgrid's 4-bar phrase boundaries (`16 beats`) and align `Drop` / `Chorus` cues to the exact sub-bass downbeat when beatgrid metadata is available.
 
 
-- **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
-- **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
+
+
 
 ---
 
