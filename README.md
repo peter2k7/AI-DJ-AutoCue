@@ -20,9 +20,13 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Outro** (Cyan)
 - or customize colors and labels see Rekordbox support snapshot below
 
-## Acknowledgements
-I want to thank openmirlab https://github.com/mir-aidj/all-in-one and mir-aidj https://github.com/openmirlab/all-in-one-infer for allowing the use of their code. 
-Please visit their links to review their licensing terms.
+### Acknowledgments
+
+- **`turbo` (`turbo-spectral`) Engine:** Custom GPU/CPU spectral novelty and sub-bass energy detector built natively with [PyTorch](https://pytorch.org) and [torchaudio](https://pytorch.org), inspired by checkerboard self-similarity novelty methods in Music Information Retrieval (Foote, 2000).
+- **Deep-Learning Structure Analysis (`strict` / `balanced` / `fast`):** Powered by [All-In-One Music Structure Analysis](https://github.com) (`allin1-infer`, Taejun Kim & Juhan Nam) and Meta's [Demucs](https://github.com) source separation.
+- **Audio & Tag Processing:** [FFmpeg](https://ffmpeg.org) and [Mutagen](https://readthedocs.io).
+- Please review their licensing terms
+
 
 
 ## Snapshot of Virtual DJ
