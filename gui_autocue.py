@@ -308,7 +308,7 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.5.0" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.5.1" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
@@ -668,7 +668,6 @@ def _predict_with_turbo_cuenet(wav, sr, device):
     if mdl is None:
         return None
     with torch.inference_mode():
-        # MelSpectrogram STFT runs fastest & most reliably on CPU/CUDA/MPS, then neural forward runs on target GPU
         spec_dev = dev if str(dev) in ("cuda", "cpu") or str(dev).startswith("cuda") else torch.device("cpu")
         x = wav.mean(dim=0).to(spec_dev)
         duration = x.numel() / float(sr)
@@ -960,8 +959,6 @@ def estimate_scan_stats(total_tracks, profile):
         sec_per_track = 24.0 if profile == "fast" else 28.0
     elif COMPUTE_DEVICE == "mps":
         sec_per_track = 22.0 if profile == "fast" else 26.0
-    elif IS_DIRECTML:
-        sec_per_track = 35.0 if profile == "fast" else 42.0
     else:
         cores = os.cpu_count() or 4
         sec_per_track = max(25.0, 120.0 / max(1, cores // 2))
@@ -1231,8 +1228,9 @@ class AutoCueApp:
             metas = metas or [{} for _ in paths]
             return [turbo_analyze_track(p, device=COMPUTE_DEVICE, bpm=m.get("bpm", 0.0), grid_anchor=m.get("grid_anchor")) for p, m in zip(paths, metas)]
         model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
+        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         with torch.inference_mode():
-            res = allin1_infer.analyze(paths, model=model_name, device=COMPUTE_DEVICE, stem_provider=stem_provider, multiprocess=False)
+            res = allin1_infer.analyze(paths, model=model_name, device=infer_dev, stem_provider=stem_provider, multiprocess=False)
             if not isinstance(res, list):
                 res = [res]
             return [(r, None) for r in res]
@@ -1321,12 +1319,13 @@ class AutoCueApp:
             eta_str = estimate_scan_stats(total, "fast")[1]
         self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
         stem_provider = None
+        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         if do_cues and profile != "turbo":
             self.log("Loading Demucs + AI models into memory once...")
-            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=COMPUTE_DEVICE, demucs_overlap=0.1, demucs_fp16=(COMPUTE_DEVICE == "cuda"))
+            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=infer_dev, demucs_overlap=0.1, demucs_fp16=(infer_dev == "cuda"))
         if do_any_stems:
             self.log("Loading htdemucs stem separation model into memory once...")
-            _get_demucs_stem_model(COMPUTE_DEVICE)
+            _get_demucs_stem_model(infer_dev)
 
         batch_start = time.perf_counter()
         processed = 0
@@ -1361,7 +1360,7 @@ class AutoCueApp:
                     if do_any_stems:
                         try:
                             with gpu_lock:
-                                st_status = export_all_stems(fp, stem_provider, make_vdj=do_vdj_stems, make_mp3=do_mp3_stems, device=COMPUTE_DEVICE, overwrite=bool(self.ovr_var.get()))
+                                st_status = export_all_stems(fp, stem_provider, make_vdj=do_vdj_stems, make_mp3=do_mp3_stems, device=infer_dev, overwrite=bool(self.ovr_var.get()))
                             stem_note = f" | Stems: {st_status}"
                         except Exception as e:
                             stem_note = f" | Stems error: {e}"
