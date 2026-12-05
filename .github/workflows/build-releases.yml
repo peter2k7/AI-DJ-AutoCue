@@ -1,0 +1,127 @@
+name: Build Windows & macOS Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller torch torchaudio allin1-infer mutagen numpy scipy
+
+      - name: Build Windows executable with PyInstaller
+        shell: pwsh
+        run: |
+          $ffmpegPath = (Get-Command ffmpeg.exe).Source
+          $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name "AI-DJ-AutoCue" `
+            --collect-all "allin1_infer" `
+            --collect-all "demucs_infer" `
+            --collect-all "julius" `
+            --collect-all "hydra" `
+            --collect-all "omegaconf" `
+            --collect-submodules "torchaudio" `
+            --collect-submodules "mutagen" `
+            --hidden-import "scipy.signal" `
+            --hidden-import "scipy.ndimage" `
+            --hidden-import "tkinter.colorchooser" `
+            --add-binary "$ffmpegPath;." `
+            $cuenetArg `
+            gui_autocue.py
+          Compress-Archive -Path "dist\AI-DJ-AutoCue\*" -DestinationPath "AI-DJ-AutoCue-Windows-x64.zip"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-AutoCue-Windows-x64
+          path: AI-DJ-AutoCue-Windows-x64.zip
+
+  build-macos:
+    name: Build macOS (.app)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg via Homebrew
+        run: brew install ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller torch torchaudio allin1-infer mutagen numpy scipy
+
+      - name: Build macOS .app bundle with PyInstaller
+        run: |
+          FFMPEG_PATH=$(which ffmpeg)
+          CUENET_ARG=""
+          if [ -f "turbo_cuenet.pt" ]; then CUENET_ARG="--add-data=turbo_cuenet.pt:."; fi
+          pyinstaller --noconfirm --clean --windowed --onedir \
+            --name "AI-DJ-AutoCue" \
+            --collect-all "allin1_infer" \
+            --collect-all "demucs_infer" \
+            --collect-all "julius" \
+            --collect-all "hydra" \
+            --collect-all "omegaconf" \
+            --collect-submodules "torchaudio" \
+            --collect-submodules "mutagen" \
+            --hidden-import "scipy.signal" \
+            --hidden-import "scipy.ndimage" \
+            --hidden-import "tkinter.colorchooser" \
+            --add-binary "$FFMPEG_PATH:." \
+            $CUENET_ARG \
+            gui_autocue.py
+          ditto -c -k --sequesterRsrc --keepParent "dist/AI-DJ-AutoCue.app" "AI-DJ-AutoCue-macOS-arm64.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-AutoCue-macOS-arm64
+          path: AI-DJ-AutoCue-macOS-arm64.zip
+
+  publish-release:
+    name: Attach Binaries to GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            AI-DJ-AutoCue-Windows-x64.zip
+            AI-DJ-AutoCue-macOS-arm64.zip
