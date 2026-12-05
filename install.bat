@@ -39,6 +39,8 @@ echo.
 echo [4/4] Copying app files to C:\vdj-ai...
 copy /Y "%~dp0gui_autocue.py" "C:\vdj-ai\gui_autocue.py" >nul
 copy /Y "%~dp0run.bat" "C:\vdj-ai\run.bat" >nul
+copy /Y "%~dp0gui_autocue.py" "C:\vdj-ai\gui_autocue.py" >nul
+copy /Y "%~dp0run.bat" "C:\vdj-ai\run.bat" >nul
 
 echo.
 echo ============================================
