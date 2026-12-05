@@ -28,7 +28,6 @@ if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
 def get_compute_device():
     threads = os.cpu_count() or 4
     if torch.cuda.is_available():
@@ -52,6 +51,7 @@ def get_compute_device():
     return "cpu", f"CPU ({threads} threads)", 1, rec_workers
 
 COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
+
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
         bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
@@ -71,7 +71,6 @@ def find_ffmpeg():
     return "ffmpeg"
 
 FFMPEG_BIN = find_ffmpeg()
-
 _DECODE_CACHE = {}
 _DECODE_LOCK = threading.Lock()
 _PREFETCH_POOL = ThreadPoolExecutor(max_workers=2)
@@ -104,7 +103,6 @@ def _ffmpeg_load(uri, *args, **kwargs):
     return _raw_ffmpeg_decode(key)
 
 torchaudio.load = _ffmpeg_load
-
 import allin1_infer.postprocessing as _ai_pp
 import allin1_infer.postprocessing.metrical as _ai_pp_met
 import allin1_infer.postprocessing.tempo as _ai_pp_tmp
@@ -208,6 +206,7 @@ def refine_labels(segments, cue_styles, profile="strict"):
         "bridge": "break", "break": "break", "chorus": "chorus",
         "inst": "drop", "outro": "outro",
     }
+    trim_name = cue_styles["trim"][0]
     cues = []
     for i, seg in enumerate(segments):
         raw = seg.label
@@ -234,6 +233,8 @@ def refine_labels(segments, cue_styles, profile="strict"):
 
         if cues and cues[-1][1] == label and key != "trim":
             continue
+        if cues and cues[-1][1] == trim_name and (seg.start - cues[-1][0]) < 1.0:
+            cues.pop()
         cues.append((seg.start, label, color))
     return cues
 def build_serato_markers2(cues):
@@ -253,6 +254,7 @@ def build_serato_markers2(cues):
 def write_serato_cues(filepath, cues):
     ext = os.path.splitext(filepath)[1].lower()
     v2 = build_serato_markers2(cues)
+    orig_stat = os.stat(filepath)
     if ext == ".mp3":
         try:
             tags = ID3(filepath)
@@ -274,6 +276,7 @@ def write_serato_cues(filepath, cues):
         a.tags.delall("GEOB:Serato Markers2")
         a.tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=v2))
         a.save()
+    os.utime(filepath, (orig_stat.st_atime, orig_stat.st_mtime))
 
 def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
@@ -346,10 +349,16 @@ def get_audio_meta(filepath, vdj_entry=None):
                     meta["bpm"] = 60.0 / spb
             except ValueError:
                 pass
-        gp = next((p for p in song.findall("Poi") if p.get("Type") == "beatgrid"), None)
-        if gp is not None and gp.get("Pos"):
+        for p in song.findall("Poi"):
+            if (p.get("Type") == "beatgrid" or (p.get("Type") == "automix" and p.get("Point") == "cutStart")) and p.get("Pos"):
+                try:
+                    meta["grid_anchor"] = float(p.get("Pos"))
+                    break
+                except ValueError:
+                    pass
+        if meta["grid_anchor"] is None and scan is not None and scan.get("Phase"):
             try:
-                meta["grid_anchor"] = float(gp.get("Pos"))
+                meta["grid_anchor"] = float(scan.get("Phase"))
             except ValueError:
                 pass
     if meta["duration"] <= 0:
@@ -377,27 +386,35 @@ def get_db_path(target):
                 return vol_db
         return os.path.expanduser("~/Library/Application Support/VirtualDJ/database.xml")
 
-class _SimpleSeg:
-    def __init__(self, start, end, label):
-        self.start = float(start)
-        self.end = float(end)
-        self.label = label
-
-class _SimpleResult:
-    def __init__(self, segments):
-        self.segments = segments
-
 def snap_grid(pos, song_elem, label="", trim_label="Trim", audio_cache=None):
     scan = song_elem.find("Scan")
-    gp = next((p for p in song_elem.findall("Poi") if p.get("Type") == "beatgrid"), None)
-    if scan is None or gp is None or not scan.get("Bpm") or not gp.get("Pos"):
+    if scan is None or not scan.get("Bpm"):
         return pos
-    spb = float(scan.get("Bpm"))
+    try:
+        spb = float(scan.get("Bpm"))
+    except ValueError:
+        return pos
     if spb <= 0:
         return pos
+
+    anc = None
+    for p in song_elem.findall("Poi"):
+        if (p.get("Type") == "beatgrid" or (p.get("Type") == "automix" and p.get("Point") == "cutStart")) and p.get("Pos"):
+            try:
+                anc = float(p.get("Pos"))
+                break
+            except ValueError:
+                pass
+    if anc is None and scan.get("Phase"):
+        try:
+            anc = float(scan.get("Phase"))
+        except ValueError:
+            pass
+    if anc is None:
+        return pos
+
     bar = spb * 4.0
     phrase = bar * 4.0
-    anc = float(gp.get("Pos"))
 
     nearest_phrase = anc + round((pos - anc) / phrase) * phrase
     if abs(nearest_phrase - pos) <= bar * 1.5:
@@ -410,7 +427,7 @@ def snap_grid(pos, song_elem, label="", trim_label="Trim", audio_cache=None):
         mono = wav.mean(dim=0)
         best_pos = snapped
         best_jump = -1e9
-        for bar_offset in (-1, 0, 1):
+        for bar_offset in (-3, -2, -1, 0, 1, 2, 3):
             cand = snapped + (bar_offset * bar)
             if cand < bar or (cand + bar) * sr >= mono.numel():
                 continue
@@ -419,13 +436,24 @@ def snap_grid(pos, song_elem, label="", trim_label="Trim", audio_cache=None):
             s2 = int((cand + bar) * sr)
             e_before = float((mono[s0:s1] ** 2).mean().item())
             e_after = float((mono[s1:s2] ** 2).mean().item())
-            jump = e_after - (e_before * 1.15)
+            jump = e_after - (e_before * 1.20)
             if jump > best_jump:
                 best_jump = jump
                 best_pos = cand
         snapped = max(0.0, best_pos)
-    return snapped
-def turbo_analyze_track(filepath, device="cpu"):
+
+    return max(0.0, anc + round((snapped - anc) / bar) * bar)
+class _SimpleSeg:
+    def __init__(self, start, end, label):
+        self.start = float(start)
+        self.end = float(end)
+        self.label = label
+
+class _SimpleResult:
+    def __init__(self, segments):
+        self.segments = segments
+
+def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None):
     wav, sr = torchaudio.load(filepath)
     dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
     with torch.inference_mode():
@@ -434,17 +462,20 @@ def turbo_analyze_track(filepath, device="cpu"):
         if duration < 15.0:
             return _SimpleResult([_SimpleSeg(0.0, duration, "intro")]), (wav, sr)
 
-        hop = 2048
+        hop = 1024
         mel_tf = torchaudio.transforms.MelSpectrogram(
             sample_rate=sr, n_fft=4096, hop_length=hop, n_mels=64, f_min=30.0, f_max=16000.0
         ).to(dev)
         mel = torch.log1p(mel_tf(mono))
         fps = sr / float(hop)
 
-        bass_env = mel[:10, :].mean(dim=0)
+        bass_env = mel[:7, :].mean(dim=0)
+        mid_env = mel[12:38, :].mean(dim=0)
+        high_env = mel[44:, :].mean(dim=0)
         full_env = mel.mean(dim=0)
+        onset_env = torch.clamp(mel[:, 1:] - mel[:, :-1], min=0.0).mean(dim=0)
+        onset_env = torch.nn.functional.pad(onset_env, (1, 0))
 
-        # Only emit a separate Trim cue if leading silence is at least 1.0 second
         frame_rms = torch.sqrt(
             torch.nn.functional.avg_pool1d(
                 (mono ** 2).view(1, 1, -1), kernel_size=4096, stride=hop, padding=2048
@@ -454,47 +485,86 @@ def turbo_analyze_track(filepath, device="cpu"):
         active_frames = torch.nonzero(frame_rms > (peak_rms * 0.02), as_tuple=False)
         trim_sec = float(active_frames[0].item() / fps) if active_frames.numel() > 0 else 0.0
 
-        k = max(3, int(round(fps * 1.5)) | 1)
-        pad = k // 2
+        eff_bpm = bpm if (bpm and 60.0 <= bpm <= 200.0) else 128.0
+        bar_sec = (60.0 / eff_bpm) * 4.0
+        phrase_sec = bar_sec * 4.0
+        anchor = float(grid_anchor) if grid_anchor is not None else (trim_sec if trim_sec >= 1.0 else 0.0)
+        while anchor > bar_sec:
+            anchor -= bar_sec
+
+        win_frames = max(8, int(round(fps * (bar_sec * 8.0))))
         mel_norm = torch.nn.functional.normalize(mel, dim=0)
-        spec_diff = torch.norm(mel_norm[:, 1:] - mel_norm[:, :-1], dim=0)
-        bass_smooth = torch.nn.functional.avg_pool1d(
-            bass_env.view(1, 1, -1), kernel_size=k, stride=1, padding=pad
-        ).squeeze()
-        bass_diff = torch.abs(bass_smooth[1:] - bass_smooth[:-1]) * 3.0
-        combined_nov = spec_diff + bass_diff
+        csum = torch.nn.functional.pad(torch.cumsum(mel_norm, dim=1), (1, 0))
+        T = mel_norm.shape[1]
 
-        nov_smooth = torch.nn.functional.avg_pool1d(
-            combined_nov.view(1, 1, -1), kernel_size=k, stride=1, padding=pad
-        ).squeeze()
+        idx_t = torch.arange(win_frames, T - win_frames, device=dev)
+        if idx_t.numel() > 0:
+            past_mean = torch.nn.functional.normalize(csum[:, idx_t] - csum[:, idx_t - win_frames], dim=0)
+            fut_mean = torch.nn.functional.normalize(csum[:, idx_t + win_frames] - csum[:, idx_t], dim=0)
+            struct_nov = 1.0 - (past_mean * fut_mean).sum(dim=0)
+            nov_full = torch.nn.functional.pad(struct_nov, (win_frames, win_frames))
+        else:
+            nov_full = torch.zeros(T, device=dev)
 
-        min_gap = int(round(fps * 12.0))
-        nov_cpu = nov_smooth.cpu().numpy()
-        bass_cpu = bass_smooth.cpu().numpy()
-        full_cpu = torch.nn.functional.avg_pool1d(
-            full_env.view(1, 1, -1), kernel_size=k, stride=1, padding=pad
-        ).squeeze().cpu().numpy()
-
-        peaks = []
-        for idx in range(min_gap, len(nov_cpu) - min_gap):
-            local_win = nov_cpu[max(0, idx - min_gap):min(len(nov_cpu), idx + min_gap)]
-            if nov_cpu[idx] >= local_win.max() and nov_cpu[idx] > float(local_win.mean() * 1.15):
-                if not peaks or (idx - peaks[-1]) >= min_gap:
-                    peaks.append(idx)
-
-        if len(peaks) > 7:
-            top_idx = sorted(np.argsort(nov_cpu[peaks])[-7:])
-            peaks = [peaks[i] for i in top_idx]
+        k = max(3, int(round(fps * bar_sec)) | 1)
+        pad = k // 2
+        bass_smooth = torch.nn.functional.avg_pool1d(bass_env.view(1, 1, -1), k, 1, pad).squeeze()
+        mid_smooth = torch.nn.functional.avg_pool1d(mid_env.view(1, 1, -1), k, 1, pad).squeeze()
+        high_smooth = torch.nn.functional.avg_pool1d(high_env.view(1, 1, -1), k, 1, pad).squeeze()
+        full_smooth = torch.nn.functional.avg_pool1d(full_env.view(1, 1, -1), k, 1, pad).squeeze()
+        onset_smooth = torch.nn.functional.avg_pool1d(onset_env.view(1, 1, -1), k, 1, pad).squeeze()
 
         has_trim = trim_sec >= 1.0
         first_music_t = trim_sec if has_trim else 0.0
-        cuts = [first_music_t] + [p / fps for p in peaks if (p / fps) >= first_music_t + 12.0]
-        if duration - cuts[-1] > 18.0:
-            cuts.append(max(cuts[-1] + 14.0, duration - 28.0))
+        min_gap_sec = max(10.0, phrase_sec * 1.5)
+
+        cand_times = []
+        t_cur = anchor + phrase_sec
+        while t_cur < duration - (phrase_sec * 1.5):
+            if t_cur >= first_music_t + min_gap_sec:
+                cand_times.append(t_cur)
+            t_cur += phrase_sec
+
+        nov_cpu = nov_full[:T].cpu().numpy()
+        bass_cpu = bass_smooth.cpu().numpy()
+        mid_cpu = mid_smooth.cpu().numpy()
+        high_cpu = high_smooth.cpu().numpy()
+        full_cpu = full_smooth.cpu().numpy()
+        onset_cpu = onset_smooth.cpu().numpy()
+
+        bar_f = max(2, int(round(fps * bar_sec)))
+        scored_cands = []
+        for ct in cand_times:
+            f_idx = min(T - 1, max(0, int(round(ct * fps))))
+            lo = max(0, f_idx - bar_f // 2)
+            hi = min(T, f_idx + bar_f // 2 + 1)
+            local_nov = float(nov_cpu[lo:hi].max())
+            b_pre = float(bass_cpu[max(0, f_idx - bar_f):f_idx].mean()) if f_idx > 0 else 0.0
+            b_post = float(bass_cpu[f_idx:min(T, f_idx + bar_f * 2)].mean())
+            bass_step = max(0.0, b_post - b_pre) * 2.8 + max(0.0, b_pre - b_post) * 1.6
+            scored_cands.append((ct, local_nov + bass_step))
+
+        min_sep = bar_sec * 6.0
+        scored_cands.sort(key=lambda x: x[1], reverse=True)
+        chosen_cuts = []
+        for ct, _ in scored_cands:
+            if all(abs(ct - existing) >= min_sep for existing in chosen_cuts):
+                chosen_cuts.append(ct)
+                if len(chosen_cuts) >= 7:
+                    break
+        chosen_cuts.sort()
+
+        cuts = [first_music_t] + chosen_cuts
+        if duration - cuts[-1] > phrase_sec * 1.5:
+            outro_cand = anchor + round((duration - phrase_sec * 2.0 - anchor) / phrase_sec) * phrase_sec
+            if outro_cand > cuts[-1] + min_sep:
+                cuts.append(outro_cand)
         cuts.append(duration)
 
         med_bass = float(np.median(bass_cpu))
+        med_mid = float(np.median(mid_cpu))
         med_full = float(np.median(full_cpu))
+        med_onset = float(np.median(onset_cpu))
         segments = []
         if has_trim:
             segments.append(_SimpleSeg(0.0, trim_sec, "start"))
@@ -504,28 +574,37 @@ def turbo_analyze_track(filepath, device="cpu"):
             s_t, e_t = cuts[i], cuts[i + 1]
             f0, f1 = int(s_t * fps), max(int(s_t * fps) + 1, int(e_t * fps))
             seg_bass = float(bass_cpu[f0:f1].mean())
+            seg_mid = float(mid_cpu[f0:f1].mean())
             seg_full = float(full_cpu[f0:f1].mean())
+            seg_onset = float(onset_cpu[f0:f1].mean())
             mid_pt = f0 + max(1, (f1 - f0) // 2)
-            bass_rise = float(bass_cpu[mid_pt:f1].mean() - bass_cpu[f0:mid_pt].mean())
+            riser = float(
+                (high_cpu[mid_pt:f1].mean() + onset_cpu[mid_pt:f1].mean())
+                - (high_cpu[f0:mid_pt].mean() + onset_cpu[f0:mid_pt].mean())
+            )
+            prev_lbl = segments[-1].label if segments else ""
 
             if i == 0:
                 lbl = "intro"
             elif i == num_sec - 1 and e_t >= duration - 1.0:
                 lbl = "outro"
-            elif seg_bass < med_bass * 0.90 and bass_rise > 0.06:
-                lbl = "bridge"  # Buildup
+            elif seg_bass < med_bass * 0.95 and (riser > 0.05 or seg_onset > med_onset * 1.06):
+                lbl = "bridge"
             elif seg_bass < med_bass * 0.88:
                 lbl = "break"
-            elif seg_bass >= med_bass * 1.03 and seg_full >= med_full * 1.01:
-                prev_lbl = segments[-1].label if segments else ""
-                lbl = "inst" if prev_lbl in ("intro", "bridge", "break", "verse") else "chorus"
+            elif prev_lbl in ("bridge", "break", "intro") and seg_bass >= med_bass * 1.00 and seg_onset >= med_onset * 0.98:
+                lbl = "inst"
+            elif seg_mid >= med_mid * 1.02 and seg_full >= med_full * 1.00:
+                lbl = "chorus"
             else:
                 lbl = "verse"
             segments.append(_SimpleSeg(s_t, e_t, lbl))
 
         return _SimpleResult(segments), (wav, sr)
-
-
+def _hex_to_vdj_argb(hc):
+    hc = hc.lstrip("#")
+    r, g, b = int(hc[0:2], 16), int(hc[2:4], 16), int(hc[4:6], 16)
+    return 0xFF000000 | (r << 16) | (g << 8) | b
 
 def inject_xml(xml_text, raw_fp, pois):
     esc = raw_fp.replace("&", "&amp;").replace('"', "&quot;").replace("'", "&apos;")
@@ -533,7 +612,7 @@ def inject_xml(xml_text, raw_fp, pois):
     def repl(m):
         body = re.sub(r'\s*<Poi\b[^>]*\bType="cue"[^>]*/>\s*', "\n  ", m.group(2))
         lines = "\n".join(
-            f'  <Poi Name="{n}" Pos="{p:.3f}" Type="cue" Num="{i}" Color="{c}" />'
+            f'  <Poi Name="{n}" Pos="{p:.4f}" Num="{i}" Color="{_hex_to_vdj_argb(c)}" Type="cue" />'
             for i, (p, n, c) in enumerate(pois, 1)
         )
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
@@ -541,7 +620,7 @@ def inject_xml(xml_text, raw_fp, pois):
 
 def estimate_scan_stats(total_tracks, profile):
     if profile == "turbo":
-        sec_per_track = 1.0
+        sec_per_track = 0.8 if COMPUTE_DEVICE in ("cuda", "mps") else 2.5
     elif COMPUTE_DEVICE == "cuda":
         sec_per_track = 24.0 if profile == "fast" else 28.0
     elif COMPUTE_DEVICE == "mps":
@@ -618,7 +697,6 @@ class CueEditorDialog(tk.Toplevel):
         save_config(self.cfg)
         self.on_saved()
         self.destroy()
-
 class AutoCueApp:
     def __init__(self, root):
         self.root = root
@@ -682,6 +760,7 @@ class AutoCueApp:
         ttk.Label(cf, text=f"Workers (rec {RECOMMENDED_WORKERS}):").pack(side="left", padx=(10, 4))
         self.workers_var = tk.StringVar(value=str(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
         ttk.Entry(cf, textvariable=self.workers_var, width=3).pack(side="left")
+
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
         ttk.Label(mf, text="Cue colors:").pack(side="left", padx=(0, 6))
@@ -727,7 +806,6 @@ class AutoCueApp:
         self.prog.pack(fill="x", pady=6)
         self.logbox = tk.Text(main, height=10, bg="#09090b", fg="#a1a1aa", font=("Consolas", 9), relief="flat")
         self.logbox.pack(fill="both", expand=True)
-
     def refresh_preview_bar(self):
         sample_keys = ["trim", "verse", "chorus", "verse", "chorus", "buildup", "chorus", "outro"]
         mode = self.color_mode_var.get()
@@ -763,7 +841,7 @@ class AutoCueApp:
     def request_stop(self):
         self.stop_event.set()
         self.xbtn.config(state="disabled")
-        self.log("Stop requested — finishing active track(s), then stopping...")
+        self.log("Stop requested — finishing active track(s) and flushing database...")
 
     def start(self):
         t = self.path_var.get().strip()
@@ -799,10 +877,19 @@ class AutoCueApp:
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
 
-    def _run_batch_inference(self, paths, stem_provider):
+    def _run_batch_inference(self, paths, stem_provider, metas=None):
         profile = self.conf_var.get()
         if profile == "turbo":
-            return [turbo_analyze_track(p, device=COMPUTE_DEVICE) for p in paths]
+            metas = metas or [{} for _ in paths]
+            return [
+                turbo_analyze_track(
+                    p,
+                    device=COMPUTE_DEVICE,
+                    bpm=m.get("bpm", 0.0),
+                    grid_anchor=m.get("grid_anchor"),
+                )
+                for p, m in zip(paths, metas)
+            ]
         model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
         with torch.inference_mode():
             res = allin1_infer.analyze(
@@ -815,6 +902,7 @@ class AutoCueApp:
             if not isinstance(res, list):
                 res = [res]
             return [(r, None) for r in res]
+
     def worker(self, target):
         batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
         num_workers = max(1, int(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
@@ -871,7 +959,7 @@ class AutoCueApp:
             return
 
         est_sec, eta_str = estimate_scan_stats(total, profile)
-        self.log(f"Estimated speed: ~{est_sec:.0f}s/track | Est. total time for {total} track(s): ~{eta_str}")
+        self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
         stem_provider = None
         if profile != "turbo":
             self.log("Loading Demucs + All-In-One models into memory once...")
@@ -881,7 +969,6 @@ class AutoCueApp:
                 demucs_overlap=0.1,
                 demucs_fp16=(COMPUTE_DEVICE == "cuda"),
             )
-
         batch_start = time.perf_counter()
         processed = 0
         unsaved_vdj = 0
@@ -889,6 +976,7 @@ class AutoCueApp:
         trim_label = self.cfg["cues"]["trim"][0]
         io_lock = threading.Lock()
         gpu_lock = threading.Lock()
+
         def _process_results(chunk, results, elapsed):
             nonlocal processed, unsaved_vdj, xml_text
             per_track = elapsed / max(1, len(chunk))
@@ -949,15 +1037,16 @@ class AutoCueApp:
                 return chunk, None, 0.0
             t0 = time.perf_counter()
             paths = [item[0] for item in chunk]
+            metas = [item[2] for item in chunk]
             try:
                 with gpu_lock:
-                    res = self._run_batch_inference(paths, stem_provider)
+                    res = self._run_batch_inference(paths, stem_provider, metas)
             except Exception:
                 res = []
-                for p in paths:
+                for p, m in zip(paths, metas):
                     try:
                         with gpu_lock:
-                            res.append(self._run_batch_inference([p], stem_provider)[0])
+                            res.append(self._run_batch_inference([p], stem_provider, [m])[0])
                     except Exception as e:
                         res.append(e)
             return chunk, res, time.perf_counter() - t0
@@ -977,7 +1066,7 @@ class AutoCueApp:
                     self.log("Stopped by user.")
                     break
                 _process_results(chunk, results, elapsed)
-                if unsaved_vdj >= 10 or (c_idx + 1) >= len(chunks):
+                if unsaved_vdj >= 5 or (c_idx + 1) >= len(chunks):
                     if unsaved_vdj > 0 and db_path:
                         with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
                             f.write(xml_text)
@@ -996,7 +1085,7 @@ class AutoCueApp:
                         if results is None:
                             continue
                         _process_results(ch, results, elapsed)
-                    if unsaved_vdj >= 10 or (w_start + window_size) >= len(chunks):
+                    if unsaved_vdj >= 5 or (w_start + window_size) >= len(chunks):
                         if unsaved_vdj > 0 and db_path:
                             with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
                                 f.write(xml_text)
@@ -1005,6 +1094,7 @@ class AutoCueApp:
         if unsaved_vdj > 0 and db_path:
             with open(db_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
                 f.write(xml_text)
+            self.log(f"Saved VirtualDJ database.xml ({unsaved_vdj} remaining track(s) flushed).")
 
         with _DECODE_LOCK:
             _DECODE_CACHE.clear()
