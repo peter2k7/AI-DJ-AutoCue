@@ -20,6 +20,12 @@ Automatically analyzes your music using AI music structure detection and places 
 - **Outro** (Cyan)
 - or customize colors and labels see Rekordbox support snapshot below
 
+## Download Standalone Apps (No Python Required)
+  **[Download Latest Release (`v1.4.0`)](https://github.com)**
+  - **Windows:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
+  - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
+
+
 ## Acknowledgments
 
 - **`TurboCueNet` & `turbo-spectral`:** Custom PyTorch neural architecture and spectral novelty engine built with [PyTorch](https://pytorch.org) and [torchaudio](https://pytorch.org).
