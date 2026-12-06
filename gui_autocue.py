@@ -1537,6 +1537,8 @@ class AutoCueApp:
                         f"  -> [{processed}/{total}] {os.path.basename(fp)} "
                         f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
+                    self.root.after(0, lambda v=processed: self.prog.config(value=v))
+
         def _analyze_chunk(chunk):
             if self.stop_event.is_set():
                 return chunk, None, 0.0
@@ -1620,4 +1622,5 @@ if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
+
 
