@@ -30,6 +30,8 @@ if %errorlevel% equ 0 (
     C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio --index-url https://pytorch.org
 ) else (
     echo   -^> Checking for AMD Radeon / Intel Arc GPU (DirectML) or CPU...
+pip install pyinstaller torch-directml
+pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mutagen numpy scipy
     C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio torch-directml onnxruntime-directml onnx onnxscript
 )
 
