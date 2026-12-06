@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
