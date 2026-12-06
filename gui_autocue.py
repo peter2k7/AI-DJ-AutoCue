@@ -78,6 +78,46 @@ def get_compute_device():
 COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
 IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str)
 
+if IS_DIRECTML:
+    try:
+        import demucs_infer.htdemucs as _dml_htd
+        _orig_htd_spec = _dml_htd.HTDemucs._spec
+        _orig_htd_ispec = _dml_htd.HTDemucs._ispec
+        _orig_htd_mag = _dml_htd.HTDemucs._magnitude
+        _orig_htd_mask = _dml_htd.HTDemucs._mask
+
+        def _dml_spec(self, x):
+            self._dml_orig_dev = x.device
+            z_cpu = _orig_htd_spec(self, x.cpu())
+            return torch.view_as_real(z_cpu).to(self._dml_orig_dev)
+
+        def _dml_mag(self, z):
+            if not z.is_complex() and z.shape[-1] == 2:
+                B, C, Fr, T, _ = z.shape
+                return z.permute(0, 1, 4, 2, 3).reshape(B, C * 2, Fr, T)
+            return _orig_htd_mag(self, z)
+
+        def _dml_mask(self, z, m):
+            if not z.is_complex() and z.shape[-1] == 2:
+                B, S, C2, Fr, T = m.shape
+                return m.view(B, S, C2 // 2, 2, Fr, T).permute(0, 1, 2, 4, 5, 3).contiguous()
+            return _orig_htd_mask(self, z, m)
+
+        def _dml_ispec(self, z, length=None, scale=0):
+            dev = getattr(self, "_dml_orig_dev", z.device)
+            if not z.is_complex() and z.shape[-1] == 2:
+                z_complex_cpu = torch.view_as_complex(z.cpu().contiguous())
+            else:
+                z_complex_cpu = z.cpu()
+            return _orig_htd_ispec(self, z_complex_cpu, length=length, scale=scale).to(dev)
+
+        _dml_htd.HTDemucs._spec = _dml_spec
+        _dml_htd.HTDemucs._magnitude = _dml_mag
+        _dml_htd.HTDemucs._mask = _dml_mask
+        _dml_htd.HTDemucs._ispec = _dml_ispec
+    except Exception:
+        pass
+
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
         bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
@@ -308,7 +348,7 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.5.1" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.6.0" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
@@ -959,6 +999,8 @@ def estimate_scan_stats(total_tracks, profile):
         sec_per_track = 24.0 if profile == "fast" else 28.0
     elif COMPUTE_DEVICE == "mps":
         sec_per_track = 22.0 if profile == "fast" else 26.0
+    elif IS_DIRECTML:
+        sec_per_track = 28.0 if profile == "fast" else 34.0
     else:
         cores = os.cpu_count() or 4
         sec_per_track = max(25.0, 120.0 / max(1, cores // 2))
@@ -1060,7 +1102,6 @@ class AutoCueApp:
         main.pack(fill="both", expand=True)
         ttk.Label(main, text="AI DJ Auto-Cue Generator", style="H.TLabel").pack(anchor="w")
         ttk.Label(main, text=f"{COMPUTE_LABEL} - VirtualDJ, Serato & rekordbox").pack(anchor="w", pady=(0, 10))
-
         pf = ttk.Frame(main)
         pf.pack(fill="x", pady=4)
         self.path_var = tk.StringVar()
@@ -1094,7 +1135,6 @@ class AutoCueApp:
         ttk.Label(cf, text=f"Workers (rec {RECOMMENDED_WORKERS}):").pack(side="left", padx=(10, 4))
         self.workers_var = tk.StringVar(value=str(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
         ttk.Entry(cf, textvariable=self.workers_var, width=3).pack(side="left")
-
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
         ttk.Label(mf, text="Cue colors:").pack(side="left", padx=(0, 6))
@@ -1180,7 +1220,6 @@ class AutoCueApp:
         self.stop_event.set()
         self.xbtn.config(state="disabled")
         self.log("Stop requested - finishing active track(s) and flushing database...")
-
     def start(self):
         t = self.path_var.get().strip()
         if not t or not os.path.exists(t):
@@ -1219,6 +1258,7 @@ class AutoCueApp:
         self.xbtn.config(state="normal")
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
+
     def _run_batch_inference(self, paths, stem_provider, metas=None):
         do_cues = bool(self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get())
         if not do_cues:
@@ -1228,13 +1268,11 @@ class AutoCueApp:
             metas = metas or [{} for _ in paths]
             return [turbo_analyze_track(p, device=COMPUTE_DEVICE, bpm=m.get("bpm", 0.0), grid_anchor=m.get("grid_anchor")) for p, m in zip(paths, metas)]
         model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
-        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         with torch.inference_mode():
-            res = allin1_infer.analyze(paths, model=model_name, device=infer_dev, stem_provider=stem_provider, multiprocess=False)
+            res = allin1_infer.analyze(paths, model=model_name, device=COMPUTE_DEVICE, stem_provider=stem_provider, multiprocess=False)
             if not isinstance(res, list):
                 res = [res]
             return [(r, None) for r in res]
-
     def worker(self, target):
         batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
         num_workers = max(1, int(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
@@ -1319,13 +1357,12 @@ class AutoCueApp:
             eta_str = estimate_scan_stats(total, "fast")[1]
         self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
         stem_provider = None
-        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         if do_cues and profile != "turbo":
             self.log("Loading Demucs + AI models into memory once...")
-            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=infer_dev, demucs_overlap=0.1, demucs_fp16=(infer_dev == "cuda"))
+            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=COMPUTE_DEVICE, demucs_overlap=0.1, demucs_fp16=(COMPUTE_DEVICE == "cuda"))
         if do_any_stems:
             self.log("Loading htdemucs stem separation model into memory once...")
-            _get_demucs_stem_model(infer_dev)
+            _get_demucs_stem_model(COMPUTE_DEVICE)
 
         batch_start = time.perf_counter()
         processed = 0
@@ -1360,7 +1397,7 @@ class AutoCueApp:
                     if do_any_stems:
                         try:
                             with gpu_lock:
-                                st_status = export_all_stems(fp, stem_provider, make_vdj=do_vdj_stems, make_mp3=do_mp3_stems, device=infer_dev, overwrite=bool(self.ovr_var.get()))
+                                st_status = export_all_stems(fp, stem_provider, make_vdj=do_vdj_stems, make_mp3=do_mp3_stems, device=COMPUTE_DEVICE, overwrite=bool(self.ovr_var.get()))
                             stem_note = f" | Stems: {st_status}"
                         except Exception as e:
                             stem_note = f" | Stems error: {e}"
