@@ -1538,7 +1538,6 @@ class AutoCueApp:
                         f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
                     self.root.after(0, lambda v=processed: self.prog.config(value=v))
-                    self.root.after(0, lambda v=processed: self.prog.config(value=v))
 
         def _analyze_chunk(chunk):
             if self.stop_event.is_set():
