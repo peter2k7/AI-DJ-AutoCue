@@ -30,6 +30,11 @@ try:
 except Exception:
     _torch_dml = None
 
+try:
+    import onnxruntime as _ort
+except Exception:
+    _ort = None
+
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
@@ -77,46 +82,6 @@ def get_compute_device():
 
 COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
 IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str)
-
-if IS_DIRECTML:
-    try:
-        import demucs_infer.htdemucs as _dml_htd
-        _orig_htd_spec = _dml_htd.HTDemucs._spec
-        _orig_htd_ispec = _dml_htd.HTDemucs._ispec
-        _orig_htd_mag = _dml_htd.HTDemucs._magnitude
-        _orig_htd_mask = _dml_htd.HTDemucs._mask
-
-        def _dml_spec(self, x):
-            self._dml_orig_dev = x.device
-            z_cpu = _orig_htd_spec(self, x.cpu())
-            return torch.view_as_real(z_cpu).to(self._dml_orig_dev)
-
-        def _dml_mag(self, z):
-            if not z.is_complex() and z.shape[-1] == 2:
-                B, C, Fr, T, _ = z.shape
-                return z.permute(0, 1, 4, 2, 3).reshape(B, C * 2, Fr, T)
-            return _orig_htd_mag(self, z)
-
-        def _dml_mask(self, z, m):
-            if not z.is_complex() and z.shape[-1] == 2:
-                B, S, C2, Fr, T = m.shape
-                return m.view(B, S, C2 // 2, 2, Fr, T).permute(0, 1, 2, 4, 5, 3).contiguous()
-            return _orig_htd_mask(self, z, m)
-
-        def _dml_ispec(self, z, length=None, scale=0):
-            dev = getattr(self, "_dml_orig_dev", z.device)
-            if not z.is_complex() and z.shape[-1] == 2:
-                z_complex_cpu = torch.view_as_complex(z.cpu().contiguous())
-            else:
-                z_complex_cpu = z.cpu()
-            return _orig_htd_ispec(self, z_complex_cpu, length=length, scale=scale).to(dev)
-
-        _dml_htd.HTDemucs._spec = _dml_spec
-        _dml_htd.HTDemucs._magnitude = _dml_mag
-        _dml_htd.HTDemucs._mask = _dml_mask
-        _dml_htd.HTDemucs._ispec = _dml_ispec
-    except Exception:
-        pass
 
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
@@ -348,7 +313,7 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<DJ_PLAYLISTS Version="1.0.0">',
-        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.6.0" Company="peter2k7" />',
+        '  <PRODUCT Name="AI-DJ-AutoCue" Version="1.6.1" Company="peter2k7" />',
         f'  <COLLECTION Entries="{len(tracks_data)}">',
     ]
     for tid, item in enumerate(tracks_data, start=1):
@@ -393,16 +358,152 @@ def write_rekordbox_xml(xml_out_path, tracks_data):
     ])
     with open(xml_out_path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(lines))
-_DEMUCS_STEM_MODEL = {"model": None, "device": None}
+class _HTDemucsCoreModule(torch.nn.Module):
+    def __init__(self, htd):
+        super().__init__()
+        self.htd = htd
 
+    def forward(self, mag, mix):
+        htd = self.htd
+        x = mag
+        B, C, Fq, T = x.shape
+        mean = x.mean(dim=(1, 2, 3), keepdim=True)
+        std = x.std(dim=(1, 2, 3), keepdim=True)
+        x = (x - mean) / (1e-5 + std)
+
+        xt = mix
+        meant = xt.mean(dim=(1, 2), keepdim=True)
+        stdt = xt.std(dim=(1, 2), keepdim=True)
+        xt = (xt - meant) / (1e-5 + stdt)
+
+        saved, saved_t, lengths, lengths_t = [], [], [], []
+        for idx, encode in enumerate(htd.encoder):
+            lengths.append(x.shape[-1])
+            inject = None
+            if idx < len(htd.tencoder):
+                lengths_t.append(xt.shape[-1])
+                tenc = htd.tencoder[idx]
+                xt = tenc(xt)
+                if not tenc.empty:
+                    saved_t.append(xt)
+                else:
+                    inject = xt
+            x = encode(x, inject)
+            if idx == 0 and htd.freq_emb is not None:
+                frs = torch.arange(x.shape[-2], device=x.device)
+                emb = htd.freq_emb(frs).t()[None, :, :, None].expand_as(x)
+                x = x + htd.freq_emb_scale * emb
+            saved.append(x)
+        if htd.crosstransformer:
+            if htd.bottom_channels:
+                b, c, f, t = x.shape
+                x = x.reshape(b, c, f * t)
+                x = htd.channel_upsampler(x)
+                x = x.reshape(b, c, f, t)
+                xt = htd.channel_upsampler_t(xt)
+            x, xt = htd.crosstransformer(x, xt)
+            if htd.bottom_channels:
+                x = x.reshape(b, c, f * t)
+                x = htd.channel_downsampler(x)
+                x = x.reshape(b, c, f, t)
+                xt = htd.channel_downsampler_t(xt)
+
+        for idx, decode in enumerate(htd.decoder):
+            skip = saved.pop(-1)
+            x, pre = decode(x, skip, lengths.pop(-1))
+            offset = htd.depth - len(htd.tdecoder)
+            if idx >= offset:
+                tdec = htd.tdecoder[idx - offset]
+                length_t = lengths_t.pop(-1)
+                if tdec.empty:
+                    pre = pre[:, :, 0]
+                    xt, _ = tdec(pre, None, length_t)
+                else:
+                    skip = saved_t.pop(-1)
+                    xt, _ = tdec(xt, skip, length_t)
+
+        S = len(htd.sources)
+        x = x.view(B, S, -1, Fq, T) * std[:, None] + mean[:, None]
+        xt = xt.view(B, S, -1, mix.shape[-1]) * stdt[:, None] + meant[:, None]
+        return x, xt
+class _DmlOnnxHTDemucsWrapper(torch.nn.Module):
+    def __init__(self, htd, ort_sess):
+        super().__init__()
+        self.htd = htd
+        self.ort_sess = ort_sess
+        self.sources = htd.sources
+        self.samplerate = htd.samplerate
+        self.segment = htd.segment
+        self.audio_channels = htd.audio_channels
+
+    def forward(self, mix):
+        htd = self.htd
+        mix_cpu = mix.cpu().float()
+        training_length = int(htd.segment * htd.samplerate)
+        length_pre_pad = None
+        if mix_cpu.shape[-1] < training_length:
+            length_pre_pad = mix_cpu.shape[-1]
+            mix_cpu = torch.nn.functional.pad(mix_cpu, (0, training_length - length_pre_pad))
+        z = htd._spec(mix_cpu)
+        mag = htd._magnitude(z).contiguous()
+        x_freq_np, xt_time_np = self.ort_sess.run(None, {"mag": mag.numpy(), "mix": mix_cpu.contiguous().numpy()})
+        zout = htd._mask(z, torch.from_numpy(x_freq_np))
+        out = htd._ispec(zout, training_length) + torch.from_numpy(xt_time_np)
+        if length_pre_pad:
+            out = out[..., :length_pre_pad]
+        return out
+
+_DEMUCS_STEM_MODEL = {"model": None, "device": None, "dml_onnx_active": False}
+
+def _build_dml_onnx_wrapper(htd_cpu):
+    if _ort is None or "DmlExecutionProvider" not in _ort.get_available_providers():
+        return None
+    cache_dir = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "AI-DJ-AutoCue")
+    os.makedirs(cache_dir, exist_ok=True)
+    onnx_path = os.path.join(cache_dir, "htdemucs_core_v1.onnx")
+    if not os.path.exists(onnx_path):
+        training_length = int(htd_cpu.segment * htd_cpu.samplerate)
+        dummy_mix = torch.zeros(1, htd_cpu.audio_channels, training_length, dtype=torch.float32)
+        dummy_mag = htd_cpu._magnitude(htd_cpu._spec(dummy_mix))
+        core = _HTDemucsCoreModule(htd_cpu).eval()
+        tmp_onnx = onnx_path + ".tmp"
+        torch.onnx.export(
+            core,
+            (dummy_mag, dummy_mix),
+            tmp_onnx,
+            input_names=["mag", "mix"],
+            output_names=["x_freq", "xt_time"],
+            opset_version=17,
+            do_constant_folding=True,
+        )
+        os.replace(tmp_onnx, onnx_path)
+    so = _ort.SessionOptions()
+    so.enable_mem_pattern = False
+    so.execution_mode = _ort.ExecutionMode.ORT_SEQUENTIAL
+    sess = _ort.InferenceSession(onnx_path, sess_options=so, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
+    return _DmlOnnxHTDemucsWrapper(htd_cpu, sess)
 def _get_demucs_stem_model(device="cuda"):
     dev = _resolve_torch_device(device)
     if _DEMUCS_STEM_MODEL["model"] is not None and str(_DEMUCS_STEM_MODEL["device"]) == str(dev):
         return _DEMUCS_STEM_MODEL["model"], dev
     from demucs_infer.pretrained import get_model
     mdl = get_model("htdemucs")
-    mdl.to(dev)
     mdl.eval()
+    if IS_DIRECTML:
+        try:
+            dml_wrap = _build_dml_onnx_wrapper(mdl.cpu())
+            if dml_wrap is not None:
+                _DEMUCS_STEM_MODEL["model"] = dml_wrap
+                _DEMUCS_STEM_MODEL["device"] = dev
+                _DEMUCS_STEM_MODEL["dml_onnx_active"] = True
+                return dml_wrap, torch.device("cpu")
+        except Exception:
+            pass
+        mdl.to("cpu")
+        _DEMUCS_STEM_MODEL["model"] = mdl
+        _DEMUCS_STEM_MODEL["device"] = dev
+        return mdl, torch.device("cpu")
+    mdl.to(dev)
     _DEMUCS_STEM_MODEL["model"] = mdl
     _DEMUCS_STEM_MODEL["device"] = dev
     return mdl, dev
@@ -418,6 +519,7 @@ def _run_htdemucs_with_fallback(wav, device):
         sources = sources * (ref.std() + 1e-8) + ref.mean()
         return {name: sources[i].cpu() for i, name in enumerate(list(mdl.sources))}
     except Exception:
+        _DEMUCS_STEM_MODEL["model"] = None
         mdl_cpu, cpu_dev = _get_demucs_stem_model("cpu")
         mix = wav.unsqueeze(0).to(cpu_dev)
         ref = mix.mean(0)
@@ -425,7 +527,6 @@ def _run_htdemucs_with_fallback(wav, device):
         sources = apply_model(mdl_cpu, mix_norm, shifts=1, split=True, overlap=0.1, progress=False)[0]
         sources = sources * (ref.std() + 1e-8) + ref.mean()
         return {name: sources[i].cpu() for i, name in enumerate(list(mdl_cpu.sources))}
-
 def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False, device="cuda", overwrite=False):
     vdj_out = filepath + ".vdjstems"
     track_dir = os.path.dirname(os.path.abspath(filepath))
@@ -564,7 +665,6 @@ def get_db_path(target):
             if os.path.exists(vol_db):
                 return vol_db
         return os.path.expanduser("~/Library/Application Support/VirtualDJ/database.xml")
-
 def snap_grid(pos, song_elem, label="", trim_label="Trim", audio_cache=None):
     scan = song_elem.find("Scan")
     if scan is None or not scan.get("Bpm"):
@@ -1000,7 +1100,7 @@ def estimate_scan_stats(total_tracks, profile):
     elif COMPUTE_DEVICE == "mps":
         sec_per_track = 22.0 if profile == "fast" else 26.0
     elif IS_DIRECTML:
-        sec_per_track = 28.0 if profile == "fast" else 34.0
+        sec_per_track = 18.0 if profile == "fast" else 24.0
     else:
         cores = os.cpu_count() or 4
         sec_per_track = max(25.0, 120.0 / max(1, cores // 2))
@@ -1102,6 +1202,7 @@ class AutoCueApp:
         main.pack(fill="both", expand=True)
         ttk.Label(main, text="AI DJ Auto-Cue Generator", style="H.TLabel").pack(anchor="w")
         ttk.Label(main, text=f"{COMPUTE_LABEL} - VirtualDJ, Serato & rekordbox").pack(anchor="w", pady=(0, 10))
+
         pf = ttk.Frame(main)
         pf.pack(fill="x", pady=4)
         self.path_var = tk.StringVar()
@@ -1116,7 +1217,6 @@ class AutoCueApp:
         ttk.Entry(hf, textvariable=self.hf_var, show="*").pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(hf, text="Save Token", command=self.on_save_token).pack(side="left", padx=(0, 4))
         ttk.Button(hf, text="Customize Cues", command=self.open_cue_editor).pack(side="left")
-
         cf = ttk.Frame(main)
         cf.pack(fill="x", pady=(2, 6))
         ttk.Label(cf, text="Confidence:").pack(side="left", padx=(0, 4))
@@ -1135,6 +1235,7 @@ class AutoCueApp:
         ttk.Label(cf, text=f"Workers (rec {RECOMMENDED_WORKERS}):").pack(side="left", padx=(10, 4))
         self.workers_var = tk.StringVar(value=str(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
         ttk.Entry(cf, textvariable=self.workers_var, width=3).pack(side="left")
+
         mf = ttk.Frame(main)
         mf.pack(fill="x", pady=(2, 6))
         ttk.Label(mf, text="Cue colors:").pack(side="left", padx=(0, 6))
@@ -1220,6 +1321,7 @@ class AutoCueApp:
         self.stop_event.set()
         self.xbtn.config(state="disabled")
         self.log("Stop requested - finishing active track(s) and flushing database...")
+
     def start(self):
         t = self.path_var.get().strip()
         if not t or not os.path.exists(t):
@@ -1258,7 +1360,6 @@ class AutoCueApp:
         self.xbtn.config(state="normal")
         self.logbox.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(t,), daemon=True).start()
-
     def _run_batch_inference(self, paths, stem_provider, metas=None):
         do_cues = bool(self.vdj_var.get() or self.ser_var.get() or self.rbx_var.get())
         if not do_cues:
@@ -1268,11 +1369,13 @@ class AutoCueApp:
             metas = metas or [{} for _ in paths]
             return [turbo_analyze_track(p, device=COMPUTE_DEVICE, bpm=m.get("bpm", 0.0), grid_anchor=m.get("grid_anchor")) for p, m in zip(paths, metas)]
         model_name = "harmonix-fold0" if profile == "fast" else "harmonix-all"
+        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         with torch.inference_mode():
-            res = allin1_infer.analyze(paths, model=model_name, device=COMPUTE_DEVICE, stem_provider=stem_provider, multiprocess=False)
+            res = allin1_infer.analyze(paths, model=model_name, device=infer_dev, stem_provider=stem_provider, multiprocess=False)
             if not isinstance(res, list):
                 res = [res]
             return [(r, None) for r in res]
+
     def worker(self, target):
         batch_size = max(1, int(self.cfg.get("batch_size", RECOMMENDED_BATCH)))
         num_workers = max(1, int(self.cfg.get("num_workers", RECOMMENDED_WORKERS)))
@@ -1357,12 +1460,15 @@ class AutoCueApp:
             eta_str = estimate_scan_stats(total, "fast")[1]
         self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
         stem_provider = None
+        infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         if do_cues and profile != "turbo":
             self.log("Loading Demucs + AI models into memory once...")
-            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=COMPUTE_DEVICE, demucs_overlap=0.1, demucs_fp16=(COMPUTE_DEVICE == "cuda"))
+            stem_provider = allin1_infer.DemucsProvider(model_name="htdemucs", device=infer_dev, demucs_overlap=0.1, demucs_fp16=(infer_dev == "cuda"))
         if do_any_stems:
             self.log("Loading htdemucs stem separation model into memory once...")
             _get_demucs_stem_model(COMPUTE_DEVICE)
+            if _DEMUCS_STEM_MODEL.get("dml_onnx_active"):
+                self.log("DirectML ONNX GPU acceleration enabled for htdemucs stem separation!")
 
         batch_start = time.perf_counter()
         processed = 0
@@ -1431,8 +1537,7 @@ class AutoCueApp:
                         f"  -> [{processed}/{total}] {os.path.basename(fp)} "
                         f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
-                    self.root.after(0, lambda v=processed: self.prog.config(value=v))
-        def _analyze_chunk(chunk):
+                   def _analyze_chunk(chunk):
             if self.stop_event.is_set():
                 return chunk, None, 0.0
             t0 = time.perf_counter()
@@ -1515,3 +1620,4 @@ if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
+         self.root.after(0, lambda v=processed: self.prog.config(value=v))
