@@ -84,9 +84,12 @@ AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple 
   - You can view your cue points by region and adjust by sliding the markers left/right accordingly to fine tune your edits and rename or delete on the fly.
   - Two waveform types - Centered/Flat Bottom
   - Zoom feature and resizable windows
-  - Must have 'Network Control' installed for this feature to work
+  - Must have 'Network Control' installed for this feature to work, also AI-DJ-AutoCue must be running alongside Virtual DJ
  
     <img width="1915" height="992" alt="t456MzBvmJ" src="https://github.com/user-attachments/assets/0495ab77-4fbf-4b40-b0ed-aec38f1e4686" />
+
+    <img width="1002" height="872" alt="Vqh3cBQIK4" src="https://github.com/user-attachments/assets/5a06723d-bbc5-46da-806f-f53f5e6c502a" />
+
 
 
   - Play/Pause buttons in Overlay
