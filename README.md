@@ -22,7 +22,7 @@ Automatically analyzes your music using AI music structure detection and places 
 - or customize colors and labels see Rekordbox support snapshot below
 
 ## Download Standalone Apps (No Python Required)
-  **[Download Latest Release (`v1.7.0`)](https://github.com)**
+  **[Download Latest Release (`v1.7.1`)](https://github.com)**
   - **Windows:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 
@@ -89,8 +89,13 @@ AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple 
     <img width="1915" height="992" alt="t456MzBvmJ" src="https://github.com/user-attachments/assets/0495ab77-4fbf-4b40-b0ed-aec38f1e4686" />
 
 
+  - Play/Pause buttons in Overlay
+
+    <img width="1715" height="401" alt="image" src="https://github.com/user-attachments/assets/94749608-d07e-49ea-a00b-40e337ee819b" />
  
-    <img width="1910" height="804" alt="JIQx7IfOi6" src="https://github.com/user-attachments/assets/0969fe64-80ab-4657-a359-321776e4808c" />
+  - Scrub feature - Place cursor in middle of beat grid and left click to move left to right 
+    <img width="1916" height="732" alt="image" src="https://github.com/user-attachments/assets/f0df709b-971e-4ae5-b1b1-aeb288c9541c" />
+
 
   
 - ### Analysis Engines & Confidence Profiles
