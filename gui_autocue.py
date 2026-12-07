@@ -3040,12 +3040,12 @@ class AutoCueApp:
         cf = ttk.Frame(main)
         cf.pack(fill="x", pady=(2, 6))
         ttk.Label(cf, text="Confidence:").pack(side="left", padx=(0, 4))
-        self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "strict"))
+        self.conf_var = tk.StringVar(value=self.cfg.get("confidence", "turbo"))
         conf_cb = ttk.Combobox(cf, textvariable=self.conf_var, values=["strict", "balanced", "fast", "turbo"], state="readonly", width=9)
         conf_cb.pack(side="left")
 
         ttk.Label(cf, text="Max min (0=off):").pack(side="left", padx=(10, 4))
-        self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 15)))
+        self.max_min_var = tk.StringVar(value=str(self.cfg.get("max_minutes", 10)))
         ttk.Entry(cf, textvariable=self.max_min_var, width=5).pack(side="left")
 
         ttk.Label(cf, text=f"Batch (rec {RECOMMENDED_BATCH}):").pack(side="left", padx=(10, 4))
@@ -3464,8 +3464,13 @@ class AutoCueApp:
             os.path.normcase(os.path.abspath(str(saved_path))) == key
             for saved_path in auto_generated
         )
+        configured_overrides = self.cfg.get("vdj_cue_overrides", {})
+        has_saved_override = isinstance(configured_overrides, dict) and any(
+            os.path.normcase(os.path.abspath(str(saved_path))) == key and saved_cues
+            for saved_path, saved_cues in configured_overrides.items()
+        )
         if existing_cues:
-            if is_auto_generated:
+            if is_auto_generated or has_saved_override:
                 for _overlay_deck, overlay in self._active_section_overlays():
                     state = next((item for item in overlay.vdj_states if item.get("deck") == deck), None)
                     if state is not None and os.path.normcase(os.path.abspath(str(state.get("filepath", "")))) == key:
@@ -3476,17 +3481,14 @@ class AutoCueApp:
         for track in self.overlay_tracks:
             if os.path.normcase(os.path.abspath(str(track.get("filepath", "")))) == key and track.get("cues"):
                 return
-        configured_overrides = self.cfg.get("vdj_cue_overrides", {})
-        if isinstance(configured_overrides, dict):
-            for saved_path, saved_cues in configured_overrides.items():
-                if os.path.normcase(os.path.abspath(str(saved_path))) == key and saved_cues:
-                    return
+        if has_saved_override:
+            return
         try:
             if str(self.sbtn["state"]) == "disabled":
                 return
             max_minutes = max(0.0, float(self.max_min_var.get().strip() or 0))
         except (ValueError, tk.TclError):
-            max_minutes = float(self.cfg.get("max_minutes", 15.0) or 0.0)
+            max_minutes = float(self.cfg.get("max_minutes", 10.0) or 0.0)
 
         bpm = float((loaded_track or {}).get("bpm", 0.0) or 0.0)
         grid_anchor = (loaded_track or {}).get("grid_anchor")
@@ -3669,8 +3671,8 @@ class AutoCueApp:
         try:
             max_m = max(0.0, float(self.max_min_var.get().strip() or 0))
         except ValueError:
-            max_m = 15.0
-            self.max_min_var.set("15")
+            max_m = 10.0
+            self.max_min_var.set("10")
         try:
             b_size = max(1, min(32, int(self.batch_var.get().strip() or RECOMMENDED_BATCH)))
         except ValueError:
@@ -3757,7 +3759,7 @@ class AutoCueApp:
                     fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
                     lookup[os.path.normcase(os.path.abspath(fp))] = (rp, s)
 
-        max_min = float(self.cfg.get("max_minutes", 15))
+        max_min = float(self.cfg.get("max_minutes", 10))
         max_sec = max_min * 60.0
         queue = []
         skipped_done, skipped_long = 0, 0
@@ -3969,6 +3971,5 @@ if __name__ == "__main__":
     r = tk.Tk()
     AutoCueApp(r)
     r.mainloop()
-
 
 
