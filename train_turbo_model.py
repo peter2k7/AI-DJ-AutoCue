@@ -53,14 +53,24 @@ def extract_features(filepath, device="cuda"):
         mel_tf = torchaudio.transforms.MelSpectrogram(
             sample_rate=sr, n_fft=4096, hop_length=hop, n_mels=64, f_min=30.0, f_max=16000.0
         ).to(dev)
-        mel = torch.log1p(mel_tf(x))  # [64, T]
-        mel = (mel - mel.mean(dim=1, keepdim=True)) / (mel.std(dim=1, keepdim=True) + 1e-6)
-        flux = F.pad(torch.clamp(mel[:, 1:] - mel[:, :-1], min=0.0).mean(dim=0, keepdim=True), (1, 0))
+        raw_mel = torch.log1p(mel_tf(x))  # [64, T]
+        T = raw_mel.shape[1]
+        flux = torch.norm(F.pad(torch.clamp(raw_mel[:, 1:] - raw_mel[:, :-1], min=0.0), (1, 0)), dim=0, keepdim=True)
         rms = torch.sqrt(
-            F.avg_pool1d(x.view(1, 1, -1) ** 2, kernel_size=4096, stride=hop, padding=2048).squeeze(0)[:, :mel.shape[1]] + 1e-12
+            F.avg_pool1d(x.view(1, 1, -1) ** 2, kernel_size=2048, stride=hop, padding=1024).squeeze()[:T] + 1e-12
         )
-        rms = (rms - rms.mean()) / (rms.std() + 1e-6)
-        feats = torch.cat([mel, flux, rms], dim=0).cpu()  # [66, T]
+        bass = raw_mel[:7, :].mean(dim=0, keepdim=True)
+        mid = raw_mel[12:38, :].mean(dim=0, keepdim=True)
+        high = raw_mel[44:, :].mean(dim=0, keepdim=True)
+        perc = F.pad(torch.clamp(raw_mel[:, 1:] - raw_mel[:, :-1], min=0.0).mean(dim=0, keepdim=True), (1, 0))
+
+        def norm(t):
+            return (t - t.mean(dim=-1, keepdim=True)) / (t.std(dim=-1, keepdim=True) + 1e-6)
+
+        feats = torch.cat([
+            norm(raw_mel), norm(flux), norm(rms.unsqueeze(0)),
+            norm(bass), norm(mid), norm(high), norm(perc),
+        ], dim=0).cpu()  # [70, T]
     return feats, sr / float(hop)
 
 class ResBlock1D(nn.Module):
@@ -77,7 +87,7 @@ class ResBlock1D(nn.Module):
         return F.gelu(x + h)
 
 class TurboCueNet(nn.Module):
-    def __init__(self, in_features=66, hidden_dim=128, num_classes=NUM_CLASSES):
+    def __init__(self, in_features=70, hidden_dim=160, num_classes=NUM_CLASSES):
         super().__init__()
         self.stem = nn.Sequential(
             nn.Conv1d(in_features, hidden_dim, kernel_size=7, padding=3),
@@ -88,6 +98,7 @@ class TurboCueNet(nn.Module):
             ResBlock1D(hidden_dim, dilation=1),
             ResBlock1D(hidden_dim, dilation=2),
             ResBlock1D(hidden_dim, dilation=4),
+            ResBlock1D(hidden_dim, dilation=8),
         )
         self.gru = nn.GRU(
             input_size=hidden_dim,
@@ -107,18 +118,30 @@ class TurboCueNet(nn.Module):
         sec_logits = self.sec_head(h_seq).transpose(1, 2)  # [B, C, T]
         bnd_logits = self.bnd_head(h_seq).squeeze(-1)      # [B, T]
         return sec_logits, bnd_logits
-def parse_vdj_training_tracks(db_path, min_cues=4):
+def parse_vdj_training_tracks(db_path, min_cues=4, scope=None):
     if not os.path.exists(db_path):
         raise FileNotFoundError(f"VirtualDJ database not found: {db_path}")
     with open(db_path, "r", encoding="utf-8-sig") as f:
         root = ET.fromstring(f.read())
     drv = os.path.splitdrive(os.path.abspath(db_path))[0]
     samples = []
+    scoped_paths = []
+    for raw_scope in scope or []:
+        scoped_paths.append(os.path.normcase(os.path.abspath(raw_scope)))
+
+    def in_scope(filepath):
+        if not scoped_paths:
+            return True
+        absolute = os.path.normcase(os.path.abspath(filepath))
+        for root in scoped_paths:
+            if absolute == root or absolute.startswith(root.rstrip("\\/") + os.sep):
+                return True
+        return False
 
     alias_map = {
         "trim": "trim", "start": "trim",
         "intro": "intro",
-        "verse": "verse",
+        "verse": "verse", "groove": "verse",
         "buildup": "buildup", "build": "buildup", "riser": "buildup",
         "drop": "drop", "inst": "drop", "instrumental": "drop",
         "break": "break", "bridge": "break", "breakdown": "break",
@@ -132,7 +155,7 @@ def parse_vdj_training_tracks(db_path, min_cues=4):
         if not rp:
             continue
         fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
-        if not os.path.exists(fp):
+        if not os.path.exists(fp) or not in_scope(fp):
             continue
         infos = song.find("Infos")
         dur = float(infos.get("SongLength", 0)) if infos is not None else 0.0
@@ -180,7 +203,7 @@ def build_targets(num_frames, fps, cues):
 def train(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Training TurboCueNet on: {device.upper()}")
-    samples = parse_vdj_training_tracks(args.db, min_cues=args.min_cues)
+    samples = parse_vdj_training_tracks(args.db, min_cues=args.min_cues, scope=args.scope)
     print(f"Found {len(samples)} labeled tracks in {args.db}")
     if len(samples) < 10:
         print("Need at least 10 cued tracks in VirtualDJ database.xml to train. Scan a folder with 'strict' or 'balanced' first!")
@@ -194,8 +217,11 @@ def train(args):
     for i, (fp, dur, cues) in enumerate(samples, 1):
         h = hashlib.md5(os.path.abspath(fp).encode("utf-8")).hexdigest()
         cpath = os.path.join(cache_dir, f"{h}.pt")
+        cached = None
         if os.path.exists(cpath):
-            feats, fps = torch.load(cpath, weights_only=True)
+            cached = torch.load(cpath, weights_only=True)
+        if cached is not None and int(cached[0].shape[0]) == 70:
+            feats, fps = cached
         else:
             try:
                 feats, fps = extract_features(fp, device=device)
@@ -208,8 +234,17 @@ def train(args):
         if i % 25 == 0 or i == len(samples):
             print(f"  Cached/loaded {i}/{len(samples)} tracks ({time.perf_counter() - t0:.1f}s)")
 
-    model = TurboCueNet(in_features=66, hidden_dim=128, num_classes=NUM_CLASSES).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    model = TurboCueNet(in_features=70, hidden_dim=160, num_classes=NUM_CLASSES).to(device)
+    checkpoint_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turbo_cuenet.pt")
+    if os.path.exists(checkpoint_path):
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if int(checkpoint.get("in_features", 70)) == 70 and int(checkpoint.get("hidden_dim", 160)) == 160:
+                model.load_state_dict(checkpoint["state_dict"])
+                print(f"Loaded existing TurboCueNet for fine-tuning: {checkpoint_path}")
+        except Exception as exc:
+            print(f"[Warning] Could not resume existing checkpoint: {exc}")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     bce_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([8.0], device=device))
 
@@ -247,8 +282,8 @@ def train(args):
     torch.save({
         "state_dict": model.state_dict(),
         "classes": CUE_CLASSES,
-        "in_features": 66,
-        "hidden_dim": 128,
+        "in_features": 70,
+        "hidden_dim": 160,
     }, out_path)
     print(f"\nSaved trained model weights to: {out_path}")
 
@@ -257,4 +292,5 @@ if __name__ == "__main__":
     parser.add_argument("--db", default=r"D:\VirtualDJ\database.xml", help="Path to VirtualDJ database.xml")
     parser.add_argument("--epochs", type=int, default=35, help="Number of training epochs")
     parser.add_argument("--min-cues", type=int, default=4, help="Minimum cues per song to include in training")
+    parser.add_argument("--scope", action="append", default=[], help="Restrict training to this audio file or folder (repeatable)")
     train(parser.parse_args())
