@@ -245,7 +245,7 @@ def load_config():
                 "export_stems", "export_mp3_stems", "vdj_sync_overlay",
                 "vdj_deck_count", "vdj_layout", "vdj_opacity", "vdj_zoom_levels",
                 "vdj_scale_levels", "vdj_waveform_style", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_snap_cue_edits", "vdj_split_ratio",
-                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides",
+                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots",
             ):
                 if opt_key in data:
                     cfg[opt_key] = data[opt_key]
@@ -1429,7 +1429,7 @@ def resolve_cue_colors(cues, cue_styles, color_mode="section"):
         if isinstance(style, (list, tuple)) and len(style) == 2
     }
     resolved = []
-    for index, cue in enumerate(sorted(cues, key=lambda item: float(item[0]))[:12]):
+    for index, cue in enumerate(sorted(cues, key=lambda item: float(item[0]))):
         position, raw_name, raw_color = cue
         name = str(raw_name).strip() or f"Cue {index + 1}"
         if color_mode == "slot":
@@ -1515,16 +1515,18 @@ def read_vdj_section_track(filepath):
             full_path = (drive + raw_path) if (os.name == "nt" and raw_path.startswith("\\")) else raw_path
             if not raw_path or os.path.normcase(os.path.abspath(full_path)) != target:
                 continue
-            cues = []
-            for poi in song.findall("Poi"):
-                if poi.get("Type") != "cue" or poi.get("Pos") is None:
-                    continue
+            cue_entries = []
+            for cue_order, poi in enumerate((item for item in song.findall("Poi") if item.get("Type") == "cue"), 1):
                 try:
-                    position = float(poi.get("Pos"))
+                    position = float(poi.get("Pos") or 0.0)
+                    slot = int(poi.get("Num") or cue_order)
+                    if not 1 <= slot <= 12:
+                        slot = cue_order
                     argb = int(poi.get("Color") or 0) & 0xFFFFFF
-                    cues.append((position, poi.get("Name") or f"Cue {len(cues) + 1}", f"#{argb:06X}"))
+                    cue_entries.append((position, poi.get("Name") or f"Cue {slot}", f"#{argb:06X}", slot))
                 except ValueError:
                     continue
+            cue_entries.sort(key=lambda entry: entry[0])
             duration = 0.0
             infos = song.find("Infos")
             if infos is not None and infos.get("SongLength"):
@@ -1555,7 +1557,8 @@ def read_vdj_section_track(filepath):
                         pass
             return {
                 "filepath": filepath,
-                "cues": sorted(cues),
+                "cues": [(position, name, color) for position, name, color, _slot in cue_entries],
+                "cue_slots": [slot for _position, _name, _color, slot in cue_entries],
                 "duration": duration,
                 "bpm": bpm,
                 "grid_anchor": grid_anchor,
@@ -1584,6 +1587,12 @@ class SectionBarOverlay(tk.Toplevel):
             for path, cues in stored_overrides.items()
             if isinstance(stored_overrides, dict) and isinstance(cues, list)
         } if isinstance(stored_overrides, dict) else {}
+        stored_slots = cfg.get("vdj_cue_slots", {})
+        self.cue_slot_overrides = {
+            os.path.normcase(os.path.abspath(str(path))): [int(slot) for slot in slots]
+            for path, slots in stored_slots.items()
+            if isinstance(stored_slots, dict) and isinstance(slots, list)
+        } if isinstance(stored_slots, dict) else {}
         self.pad_style_syncs = {}
         self.cue_sync_pool = ThreadPoolExecutor(max_workers=1)
         self.current_index = max(0, len(self.tracks) - 1)
@@ -1599,6 +1608,14 @@ class SectionBarOverlay(tk.Toplevel):
         self.drag_start_x = 0
         self.drag_start_y = 0
         self.drag_moved = False
+        self.pending_deck_control = None
+        self.click_seek_deck = None
+        self.click_seek_geometry = None
+        self.seek_preview_position = None
+        self.pending_play_states = {}
+        self.last_scrub_sent_at = 0.0
+        self.scrub_future = None
+        self.transport_pool = ThreadPoolExecutor(max_workers=1)
         self.deck_split_ratio = max(0.2, min(0.8, float(cfg.get("vdj_split_ratio", 0.5))))
         self.title_status = ""
         self.last_title = ""
@@ -1807,6 +1824,7 @@ class SectionBarOverlay(tk.Toplevel):
             try:
                 states = []
                 track_changed = False
+                play_changed = False
                 for deck in deck_numbers:
                     now = time.monotonic()
                     meta = metadata.get(deck)
@@ -1870,11 +1888,31 @@ class SectionBarOverlay(tk.Toplevel):
                                 position_sec = max(0.0, float(elapsed_sec))
                         except ValueError:
                             pass
+                    timeline_duration_sec = duration_sec
+                    if track is not None:
+                        try:
+                            file_duration = float(track.get("duration", 0.0) or 0.0)
+                            if file_duration > 0:
+                                timeline_duration_sec = file_duration
+                        except (TypeError, ValueError):
+                            pass
+                    if position_sec is not None and duration_sec > 0:
+                        position_sec = (position_sec / duration_sec) * timeline_duration_sec
                     play_at, playing = play_cache.get(deck, (0.0, True))
                     if sampled_at - play_at >= 0.5:
                         try:
                             playing_text = self._vdj_query(port, token, f"deck {deck} play")
-                            playing = playing_text.strip().lower() in ("1", "true", "yes", "on")
+                            queried_playing = playing_text.strip().lower() in ("1", "true", "yes", "on")
+                            pending_play = self.pending_play_states.get(deck)
+                            if pending_play is not None:
+                                desired_playing, requested_at = pending_play
+                                if queried_playing == desired_playing or sampled_at - requested_at >= 1.5:
+                                    self.pending_play_states.pop(deck, None)
+                                    playing = queried_playing
+                                else:
+                                    playing = desired_playing
+                            else:
+                                playing = queried_playing
                         except (OSError, urllib.error.URLError):
                             pass
                         play_cache[deck] = (sampled_at, playing)
@@ -1888,16 +1926,17 @@ class SectionBarOverlay(tk.Toplevel):
                         raw_delta = position_sec - old["position"]
                         if playing and elapsed > 0 and -0.02 <= raw_delta <= elapsed * 2.5:
                             velocity = raw_delta / elapsed
-                        elif playing:
-                            velocity = 1.0
                     elif playing:
                         velocity = 1.0
+                    if old is not None and bool(old.get("playing")) != playing:
+                        play_changed = True
 
                     state = {
                         "deck": deck,
                         "filepath": filepath,
                         "position": position_sec,
-                        "duration": duration_sec,
+                        "duration": timeline_duration_sec,
+                        "vdj_duration": duration_sec,
                         "velocity": velocity,
                         "playing": playing,
                         "sampled_at": sampled_at,
@@ -1909,7 +1948,7 @@ class SectionBarOverlay(tk.Toplevel):
                 if generation != self.vdj_poll_generation or self.vdj_sync_stop.is_set():
                     break
                 self.vdj_states = states
-                if track_changed:
+                if track_changed or play_changed:
                     self.after(0, self.draw)
                 for state in states:
                     self._sync_pad_styles_if_needed(state)
@@ -1929,6 +1968,8 @@ class SectionBarOverlay(tk.Toplevel):
             self.vdj_sync_stop.wait(remaining)
 
     def _display_position(self, state):
+        if self.click_seek_deck == state.get("deck") and self.seek_preview_position is not None:
+            return self.seek_preview_position
         position = float(state.get("position", 0.0))
         velocity = float(state.get("velocity", 0.0))
         sampled_at = float(state.get("sampled_at", 0.0))
@@ -1936,7 +1977,7 @@ class SectionBarOverlay(tk.Toplevel):
             poll_hz = max(30, min(60, int(self.vdj_poll_hz_var.get())))
         except (ValueError, tk.TclError):
             poll_hz = 1
-        extrapolation_limit = 1.1 if (state.get("playing") or velocity > 0) else max(0.12, min(1.1, (1.0 / poll_hz) + 0.1))
+        extrapolation_limit = max(0.1, min(0.2, (2.0 / poll_hz) + 0.03))
         extrapolation = min(extrapolation_limit, max(0.0, time.monotonic() - sampled_at)) if sampled_at else 0.0
         duration = float(state.get("duration", 0.0) or 0.0)
         projected = position + (velocity * extrapolation)
@@ -1970,7 +2011,7 @@ class SectionBarOverlay(tk.Toplevel):
                     / dynamic_duration
                     * geometry.get("bar_width", 1.0)
                 )
-                if drift_pixels >= 1.0:
+                if abs(geometry.get("scene_offset", 0.0)) >= 7.0 or drift_pixels >= 8.0 or abs(dynamic_duration - geometry.get("view_duration", dynamic_duration)) > 0.01:
                     needs_view_redraw = True
                     break
             if needs_view_redraw:
@@ -1987,6 +2028,16 @@ class SectionBarOverlay(tk.Toplevel):
                 continue
             view_start = geometry["view_start"]
             view_duration = geometry["view_duration"]
+            dynamic_start, dynamic_duration = self._timeline_window(state.get("track"), state)
+            if dynamic_duration > 0:
+                scene_shift = -(
+                    (dynamic_start - view_start) / dynamic_duration
+                ) * geometry["bar_width"]
+                if abs(scene_shift) >= 0.05:
+                    self.canvas.move(f"lane-scene-{deck}", scene_shift, 0)
+                    geometry["scene_offset"] = geometry.get("scene_offset", 0.0) + scene_shift
+                geometry["view_start"] = dynamic_start
+                view_start = dynamic_start
             position = self._display_position(state)
             x = geometry["bar_x0"] + (
                 (position - view_start) / view_duration
@@ -2035,6 +2086,20 @@ class SectionBarOverlay(tk.Toplevel):
             override = self.cue_overrides.get(key)
             if override is not None:
                 track["cues"] = list(override)
+                saved_slots = self.cue_slot_overrides.get(key)
+                if saved_slots and len(saved_slots) == len(override):
+                    expected_slots = list(range(1, len(override) + 1))
+                    track["cue_slots"] = list(expected_slots)
+                    if saved_slots != expected_slots:
+                        track["cue_slot_reindex"] = True
+                        self.cue_slot_overrides[key] = expected_slots
+                        stored_slot_map = self.cfg.get("vdj_cue_slots")
+                        if isinstance(stored_slot_map, dict):
+                            for saved_path in stored_slot_map:
+                                if os.path.normcase(os.path.abspath(str(saved_path))) == key:
+                                    stored_slot_map[saved_path] = expected_slots
+                                    save_config(self.cfg)
+                                    break
             track["cues"] = resolve_cue_colors(
                 track.get("cues", []), self.cfg.get("cues", {}), self.cfg.get("color_mode", "section")
             )
@@ -2047,12 +2112,22 @@ class SectionBarOverlay(tk.Toplevel):
     def add_track(self, track):
         override_key = os.path.normcase(os.path.abspath(track["filepath"]))
         self.cue_overrides.pop(override_key, None)
+        self.cue_slot_overrides.pop(override_key, None)
         stored = self.cfg.get("vdj_cue_overrides", {})
+        stored_slots = self.cfg.get("vdj_cue_slots", {})
+        changed = False
         if isinstance(stored, dict):
             for saved_path in list(stored):
                 if os.path.normcase(os.path.abspath(str(saved_path))) == override_key:
                     stored.pop(saved_path, None)
-                    save_config(self.cfg)
+                    changed = True
+        if isinstance(stored_slots, dict):
+            for saved_path in list(stored_slots):
+                if os.path.normcase(os.path.abspath(str(saved_path))) == override_key:
+                    stored_slots.pop(saved_path, None)
+                    changed = True
+        if changed:
+            save_config(self.cfg)
         same_path = next((i for i, item in enumerate(self.tracks) if item["filepath"] == track["filepath"]), None)
         if same_path is None:
             self.tracks.append(track)
@@ -2146,11 +2221,24 @@ class SectionBarOverlay(tk.Toplevel):
             float(item.get("duration", 0.0) or 0.0) if item else 0.0,
             max((float(cue[0]) for cue in item.get("cues", [])), default=0.0) + 0.1 if item else 0.1,
         )
+        reference_total = total
+        if self.vdj_sync_var.get() and self.deck_filter is None:
+            active_totals = [
+                float(active.get("duration", 0.0) or 0.0)
+                for active in self.vdj_states
+                if float(active.get("duration", 0.0) or 0.0) > 0
+            ]
+            if active_totals:
+                reference_total = min(active_totals)
+        if state.get("deck") == self.click_seek_deck and self.click_seek_geometry is not None:
+            return float(self.click_seek_geometry["view_start"]), float(self.click_seek_geometry["view_duration"])
         levels = self.cfg.get("vdj_zoom_levels", {})
         if not isinstance(levels, dict):
             levels = {}
         zoom = max(1.0, min(8.0, float(levels.get(str(state.get("deck", 1)), 1.0))))
-        visible = total / zoom if total > 0 else 0.0
+        vdj_duration = float(state.get("vdj_duration", 0.0) or 0.0)
+        timeline_rate = total / vdj_duration if vdj_duration > 0 else 1.0
+        visible = min(total, (reference_total / zoom) * timeline_rate) if reference_total > 0 and total > 0 else 0.0
         start = max(0.0, min(max(0.0, total - visible), self._display_position(state) - (visible / 2.0)))
         return start, visible
 
@@ -2170,17 +2258,31 @@ class SectionBarOverlay(tk.Toplevel):
             track.get("cues", []), self.cfg.get("cues", {}), self.cfg.get("color_mode", "section")
         )
 
+    def _resolved_track_cues_with_slots(self, track):
+        cues = self._resolved_track_cues(track)
+        raw_cues = list(track.get("cues", []))
+        slots = track.get("cue_slots")
+        if isinstance(slots, list) and len(slots) == len(raw_cues):
+            ordered_slots = [
+                int(slot)
+                for _cue, slot in sorted(zip(raw_cues, slots), key=lambda pair: float(pair[0][0]))
+                if 1 <= int(slot) <= 12
+            ]
+            if len(ordered_slots) == len(cues):
+                return list(zip(ordered_slots, cues))
+        return list(zip(range(1, min(12, len(cues)) + 1), cues[:12]))
+
     def _sync_track_cues_to_vdj(self, deck, track, clear=False):
         port = int(self.vdj_port_var.get())
         token = self.vdj_token_var.get().strip()
         commands = []
         if clear:
             commands.append(" & ".join(f"deck {deck} delete_cue {index}" for index in range(12, 0, -1)))
-        for index, (position, name, color) in enumerate(self._resolved_track_cues(track), 1):
+        for slot, (position, name, color) in self._resolved_track_cues_with_slots(track):
             commands.append(
-                f"deck {deck} set_cue {index} {int(round(float(position) * 1000.0))}ms & "
-                f"cue_name {index} {self._vdj_string(name)} & "
-                f"cue_color {index} {self._vdj_string(color)}"
+                f"deck {deck} set_cue {slot} {int(round(float(position) * 1000.0))}ms & "
+                f"cue_name {slot} {self._vdj_string(name)} & "
+                f"cue_color {slot} {self._vdj_string(color)}"
             )
         if commands:
             self._vdj_execute(port, token, " & ".join(commands))
@@ -2191,9 +2293,10 @@ class SectionBarOverlay(tk.Toplevel):
         if track is None or not filepath or not track.get("cues"):
             return
         cues = self._resolved_track_cues(track)
+        slot_cues = tuple(self._resolved_track_cues_with_slots(track))
         signature = (
             self.cfg.get("color_mode", "section"),
-            tuple(cues),
+            slot_cues,
             tuple((key, tuple(style)) for key, style in self.cfg.get("cues", {}).items()),
         )
         sync_key = (int(state.get("deck", 0)), os.path.normcase(os.path.abspath(filepath)))
@@ -2207,10 +2310,14 @@ class SectionBarOverlay(tk.Toplevel):
 
         def commit():
             try:
+                if track.get("cue_slot_reindex"):
+                    self._sync_track_cues_to_vdj(deck, track, clear=True)
+                    track["cue_slot_reindex"] = False
+                    return
                 commands = [
-                    f"deck {deck} cue_name {index} {self._vdj_string(name)} & "
-                    f"cue_color {index} {self._vdj_string(color)}"
-                    for index, (_position, name, color) in enumerate(cues, 1)
+                    f"deck {deck} cue_name {slot} {self._vdj_string(name)} & "
+                    f"cue_color {slot} {self._vdj_string(color)}"
+                    for slot, (_position, name, color) in self._resolved_track_cues_with_slots(track)
                 ]
                 if commands:
                     self._vdj_execute(port, token, " & ".join(commands))
@@ -2219,7 +2326,7 @@ class SectionBarOverlay(tk.Toplevel):
 
         threading.Thread(target=commit, daemon=True).start()
 
-    def _store_cue_override(self, filepath, cues):
+    def _store_cue_override(self, filepath, cues, cue_slots=None):
         key = os.path.normcase(os.path.abspath(filepath))
         normalized = list(resolve_cue_colors(
             cues, self.cfg.get("cues", {}), self.cfg.get("color_mode", "section")
@@ -2230,15 +2337,27 @@ class SectionBarOverlay(tk.Toplevel):
             stored = {}
             self.cfg["vdj_cue_overrides"] = stored
         stored[str(filepath)] = [list(cue) for cue in normalized]
+        if cue_slots and len(cue_slots) == len(normalized):
+            self.cue_slot_overrides[key] = list(cue_slots)
+            stored_slot_map = self.cfg.get("vdj_cue_slots")
+            if not isinstance(stored_slot_map, dict):
+                stored_slot_map = {}
+                self.cfg["vdj_cue_slots"] = stored_slot_map
+            stored_slot_map[str(filepath)] = list(cue_slots)
         save_config(self.cfg)
         return normalized
 
     def _queue_cue_sync(self, deck, track, clear=False):
-        snapshot = {"cues": self._resolved_track_cues(track)}
+        slot_cues = self._resolved_track_cues_with_slots(track)
+        snapshot = {
+            "cues": [cue for _slot, cue in slot_cues],
+            "cue_slots": [slot for slot, _cue in slot_cues],
+        }
         track["cues"] = list(snapshot["cues"])
+        track["cue_slots"] = list(snapshot["cue_slots"])
         filepath = track.get("filepath")
         if filepath:
-            snapshot["cues"] = self._store_cue_override(filepath, snapshot["cues"])
+            snapshot["cues"] = self._store_cue_override(filepath, snapshot["cues"], snapshot["cue_slots"])
 
         def commit():
             try:
@@ -2256,6 +2375,14 @@ class SectionBarOverlay(tk.Toplevel):
                 return state, index, x0, x1, y0, y1
         return None
 
+    def _deck_control_at_pointer(self, event):
+        for item_id in self.canvas.find_overlapping(event.x, event.y, event.x, event.y):
+            for tag in self.canvas.gettags(item_id):
+                match = re.match(r"^deck-control-(-?\d+)$", tag)
+                if match:
+                    return int(match.group(1))
+        return None
+
     def _cue_at_pointer(self, event):
         items = self.canvas.find_overlapping(event.x - 7, event.y - 7, event.x + 7, event.y + 7)
         for item_id in items:
@@ -2266,6 +2393,87 @@ class SectionBarOverlay(tk.Toplevel):
                     if deck > 0 and index >= 0:
                         return deck, index
         return None
+
+    def _toggle_vdj_deck(self, deck):
+        state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+        if state is None or not state.get("filepath"):
+            return
+        previous_playing = bool(state.get("playing"))
+        desired_playing = not previous_playing
+        state["playing"] = desired_playing
+        state["velocity"] = 0.0
+        state["sampled_at"] = time.monotonic()
+        self.pending_play_states[deck] = (desired_playing, time.monotonic())
+        self.draw()
+        port = int(self.vdj_port_var.get())
+        token = self.vdj_token_var.get().strip()
+
+        def apply_confirmed_state(playing):
+            current = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+            if current is not None:
+                current["playing"] = playing
+                current["velocity"] = 0.0 if not playing else current.get("velocity", 0.0)
+                current["sampled_at"] = time.monotonic()
+            self.draw()
+
+        def commit():
+            try:
+                actual_text = self._vdj_query(port, token, f"deck {deck} play").strip().lower()
+                if actual_text.startswith("error:"):
+                    raise RuntimeError("VirtualDJ did not report playback state")
+                actual_playing = actual_text in ("1", "true", "yes", "on")
+                confirmed_playing = not actual_playing
+                self.pending_play_states[deck] = (confirmed_playing, time.monotonic())
+                response = self._vdj_execute(port, token, f"deck {deck} {'play' if confirmed_playing else 'pause'}")
+                if response.strip().lower() == "false":
+                    raise RuntimeError("VirtualDJ rejected the playback command")
+                self.after(0, lambda: apply_confirmed_state(confirmed_playing))
+                self.after(0, lambda: self.draw_status(f"Deck {deck} {'playing' if confirmed_playing else 'paused'}"))
+            except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
+                self.pending_play_states.pop(deck, None)
+                self.after(0, lambda: apply_confirmed_state(previous_playing))
+                self.after(0, lambda message=str(exc): self.draw_status(f"Deck {deck} playback failed: {message}"))
+
+        self.transport_pool.submit(commit)
+
+    def _execute_vdj_seek(self, deck, position, announce=True):
+        state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+        if state is None:
+            return
+        source_duration = float(state.get("duration", 0.0) or 0.0)
+        if source_duration <= 0:
+            return
+        ratio = max(0.0, min(1.0, float(position) / source_duration))
+        port = int(self.vdj_port_var.get())
+        token = self.vdj_token_var.get().strip()
+        try:
+            response = self._vdj_execute(port, token, f"deck {deck} goto {ratio * 100.0:.6f}%")
+            if response.strip().lower() == "false":
+                raise RuntimeError("VirtualDJ rejected the seek command")
+            if announce:
+                self.after(0, lambda: self.draw_status(f"Deck {deck} moved to {self._time_text(position)}"))
+        except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
+            self.after(0, lambda message=str(exc): self.draw_status(f"Deck {deck} seek failed: {message}"))
+
+    def _seek_vdj_deck_at_pointer(self, deck, event):
+        state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+        geometry = self.click_seek_geometry or self.playhead_geometry.get(deck)
+        if state is None or geometry is None or geometry.get("bar_width", 0.0) <= 0:
+            return
+        position = self.seek_preview_position
+        if position is None:
+            position = geometry["view_start"] + (
+                (event.x - geometry["bar_x0"]) / geometry["bar_width"]
+            ) * geometry["view_duration"]
+        source_duration = float(state.get("duration", 0.0) or 0.0)
+        if source_duration <= 0:
+            return
+        position = max(0.0, min(source_duration, position))
+        state["position"] = position
+        state["velocity"] = 0.0
+        state["sampled_at"] = time.monotonic()
+        self.draw()
+        self.transport_pool.submit(self._execute_vdj_seek, deck, position, True)
 
     def _near_lane_split(self, event):
         return (
@@ -2287,6 +2495,7 @@ class SectionBarOverlay(tk.Toplevel):
         if not track:
             return
         cues = sorted(track.get("cues", []), key=lambda cue: float(cue[0]))
+        cue_slots = [slot for slot, _cue in self._resolved_track_cues_with_slots(track)]
         if hit is not None:
             deck, cue_index = hit
             if deck != state.get("deck") or cue_index >= len(cues):
@@ -2295,6 +2504,8 @@ class SectionBarOverlay(tk.Toplevel):
             if not messagebox.askyesno("Delete Cue", f"Delete cue {cue_index + 1} ({cue[1]}) at {self._time_text(cue[0])}?", parent=self):
                 return
             cues.pop(cue_index)
+            cue_slots = list(range(1, len(cues) + 1))
+            track["cue_slots"] = cue_slots
             track["cues"] = sorted(cues, key=lambda item: float(item[0]))
             self.draw()
             self._queue_cue_sync(state["deck"], track, clear=True)
@@ -2303,9 +2514,23 @@ class SectionBarOverlay(tk.Toplevel):
             if len(cues) >= 12:
                 messagebox.showwarning("Cue Limit", "This track already has 12 section cues.", parent=self)
                 return
-            view_start, view_duration = self._timeline_window(track, state)
-            lane_width = max(1, x1 - x0 - 16)
-            position = max(0.0, min(view_duration + view_start, view_start + ((event.x - x0 - 8) / lane_width) * view_duration))
+            geometry = self.playhead_geometry.get(state.get("deck"))
+            if geometry is None:
+                view_start, view_duration = self._timeline_window(track, state)
+                lane_height = max(1, _y1 - _y0)
+                compact = lane_height < 115
+                horizontal_pad = 8 if compact else 12
+                bar_x0 = x0 + horizontal_pad
+                bar_x1 = max(x0 + horizontal_pad + 1, x1 - horizontal_pad)
+                bar_width = max(1, bar_x1 - bar_x0)
+                geometry = {
+                    "bar_x0": bar_x0,
+                    "bar_width": bar_width,
+                    "view_start": view_start,
+                    "view_duration": view_duration,
+                }
+            position = max(0.0, min(geometry["view_duration"] + geometry["view_start"], geometry["view_start"] + ((event.x - geometry["bar_x0"]) / geometry["bar_width"]) * geometry["view_duration"]))
+            position = round(position, 3)
             new_name = simpledialog.askstring("Add Cue", f"Add cue at {self._time_text(position)}:", initialvalue="Cue", parent=self)
             if new_name is None or not new_name.strip():
                 return
@@ -2317,6 +2542,8 @@ class SectionBarOverlay(tk.Toplevel):
                 requested_name = previous_name
             cue_name, cue_color = self._cue_style_for_name(requested_name, cue_color)
             cues.insert(insert_at, (position, cue_name, cue_color))
+            cue_slots = list(range(1, len(cues) + 1))
+            track["cue_slots"] = cue_slots
         track["cues"] = sorted(cues, key=lambda cue: float(cue[0]))
         self.draw()
         self._queue_cue_sync(state["deck"], track)
@@ -2326,18 +2553,53 @@ class SectionBarOverlay(tk.Toplevel):
         self.drag_start_x = event.x
         self.drag_start_y = event.y
         self.drag_moved = False
+        control_deck = self._deck_control_at_pointer(event)
+        if control_deck is not None:
+            self.pending_deck_control = None
+            self.click_seek_deck = None
+            self.click_seek_geometry = None
+            self.seek_preview_position = None
+            self._toggle_vdj_deck(control_deck)
+            return
+        self.pending_deck_control = None
+        self.click_seek_deck = None
+        self.click_seek_geometry = None
+        self.seek_preview_position = None
         cue_hit = self._cue_at_pointer(event)
         if cue_hit is not None:
             self.drag_cue_deck, self.drag_cue_index = cue_hit
         else:
             self.drag_cue_deck = self.drag_cue_index = None
-        self.resizing_lanes = False if self.drag_cue_index is not None else self._near_lane_split(event)
+        self.resizing_lanes = False if self.drag_cue_index is not None or self.pending_deck_control is not None else self._near_lane_split(event)
+        if self.pending_deck_control is None and self.drag_cue_index is None and not self.resizing_lanes and self.vdj_sync_var.get():
+            state_info = self._state_at_pointer(event)
+            geometry = self.playhead_geometry.get(state_info[0].get("deck")) if state_info else None
+            if state_info and geometry and geometry["top"] <= event.y <= geometry["bottom"]:
+                self.click_seek_deck = state_info[0].get("deck")
+                self.click_seek_geometry = dict(geometry)
+                self.seek_preview_position = geometry["view_start"] + ((event.x - geometry["bar_x0"]) / geometry["bar_width"]) * geometry["view_duration"]
+                self.last_scrub_sent_at = 0.0
         if self.drag_cue_index is not None:
             self.canvas.config(cursor="sb_h_double_arrow")
 
     def resize_lane(self, event):
-        if self.drag_cue_index is not None and abs(event.x - self.drag_start_x) + abs(event.y - self.drag_start_y) >= 4:
+        if abs(event.x - self.drag_start_x) + abs(event.y - self.drag_start_y) >= 4:
             self.drag_moved = True
+        if self.drag_moved and self.click_seek_deck is not None and self.click_seek_geometry is not None:
+            geometry = self.click_seek_geometry
+            state = next((item for item in self.vdj_states if item.get("deck") == self.click_seek_deck), None)
+            if state is None:
+                return
+            duration = float(state.get("duration", 0.0) or 0.0)
+            position = geometry["view_start"] + ((event.x - geometry["bar_x0"]) / geometry["bar_width"]) * geometry["view_duration"]
+            self.seek_preview_position = max(0.0, min(duration, position)) if duration > 0 else max(0.0, position)
+            self.draw_status(f"Deck {self.click_seek_deck} - scrub to {self._time_text(self.seek_preview_position)}")
+            self.draw()
+            now = time.monotonic()
+            if now - self.last_scrub_sent_at >= 0.05 and (self.scrub_future is None or self.scrub_future.done()):
+                self.last_scrub_sent_at = now
+                self.scrub_future = self.transport_pool.submit(self._execute_vdj_seek, self.click_seek_deck, self.seek_preview_position, False)
+            return
         if self.drag_cue_index is not None and self.drag_cue_deck is not None:
             state = next((item for item in self.vdj_states if item.get("deck") == self.drag_cue_deck), None)
             track = state.get("track") if state else None
@@ -2355,7 +2617,7 @@ class SectionBarOverlay(tk.Toplevel):
             previous_pos = float(cues[self.drag_cue_index - 1][0]) + 0.05 if self.drag_cue_index > 0 else 0.0
             next_pos = float(cues[self.drag_cue_index + 1][0]) - 0.05 if self.drag_cue_index + 1 < len(cues) else float(state.get("duration", 0.0) or track.get("duration", position + 0.1))
             position = max(previous_pos, min(next_pos, position))
-            if self.cfg.get("vdj_snap_cue_edits", True):
+            if self.cfg.get("vdj_snap_cue_edits", False):
                 bpm = float(track.get("bpm", 0.0) or 0.0)
                 grid_anchor = track.get("grid_anchor")
                 if 30.0 <= bpm <= 300.0 and grid_anchor is not None:
@@ -2376,7 +2638,15 @@ class SectionBarOverlay(tk.Toplevel):
         self.deck_split_ratio = max(0.2, min(0.8, event.x / width))
         self.draw()
 
-    def finish_lane_resize(self, _event=None):
+    def finish_lane_resize(self, event=None):
+        if self.pending_deck_control is not None:
+            self.seek_preview_position = None
+            self.click_seek_geometry = None
+            deck = self.pending_deck_control
+            self.pending_deck_control = None
+            self.click_seek_deck = None
+            self._toggle_vdj_deck(deck)
+            return
         if self.drag_cue_index is not None and self.drag_cue_deck is not None:
             cue_index = self.drag_cue_index
             cue_deck = self.drag_cue_deck
@@ -2392,7 +2662,7 @@ class SectionBarOverlay(tk.Toplevel):
                 should_sync = was_dragged
                 if not was_dragged:
                     cue = cues[cue_index]
-                    new_name = simpledialog.askstring("Rename Cue", f"Cue {cue_index + 1} name:", initialvalue=cue[1], parent=self)
+                    new_name = simpledialog.askstring("Rename Cue", f"Cue {cue_index + 1} at {self._time_text(cue[0])} name:", initialvalue=cue[1], parent=self)
                     if new_name is not None:
                         new_name, new_color = self._cue_style_for_name(new_name, cue[2])
                         cues[cue_index] = (cue[0], new_name, new_color)
@@ -2404,6 +2674,11 @@ class SectionBarOverlay(tk.Toplevel):
         if self.resizing_lanes:
             self.cfg["vdj_split_ratio"] = round(self.deck_split_ratio, 3)
             save_config(self.cfg)
+        if self.click_seek_deck is not None and event is not None and not self.resizing_lanes:
+            self._seek_vdj_deck_at_pointer(self.click_seek_deck, event)
+        self.click_seek_deck = None
+        self.click_seek_geometry = None
+        self.seek_preview_position = None
         self.resizing_lanes = False
         self.canvas.config(cursor="crosshair")
 
@@ -2417,6 +2692,10 @@ class SectionBarOverlay(tk.Toplevel):
 
     def show_hover_time(self, event):
         if self.drag_cue_index is not None or self.resizing_lanes:
+            return
+        if self._deck_control_at_pointer(event) is not None:
+            self.canvas.config(cursor="hand2")
+            self.draw_status("Click to play or pause this deck")
             return
         if self._cue_at_pointer(event) is not None:
             self.canvas.config(cursor="sb_h_double_arrow")
@@ -2432,10 +2711,16 @@ class SectionBarOverlay(tk.Toplevel):
                 x0, x1, y0, y1 = self._lane_bounds(index, len(self.vdj_states))
                 if x0 <= event.x <= x1 and y0 <= event.y <= y1:
                     item = state.get("track")
-                    view_start, view_duration = self._timeline_window(item, state)
-                    lane_width = max(1, x1 - x0 - 24)
-                    position = view_start + ((event.x - x0 - 12) / lane_width) * view_duration
-                    self.draw_status(f"Deck {state['deck']} - {self._time_text(position)}")
+                    geometry = self.playhead_geometry.get(state.get("deck"))
+                    if geometry and geometry["top"] <= event.y <= geometry["bottom"]:
+                        self.canvas.config(cursor="hand2")
+                    if geometry:
+                        position = geometry["view_start"] + ((event.x - geometry["bar_x0"]) / geometry["bar_width"]) * geometry["view_duration"]
+                    else:
+                        view_start, view_duration = self._timeline_window(item, state)
+                        lane_width = max(1, x1 - x0 - 24)
+                        position = view_start + ((event.x - x0 - 12) / lane_width) * view_duration
+                    self.draw_status(f"Deck {state['deck']} - {self._time_text(position)} - click-drag to scrub")
                     return
         elif self.tracks:
             duration = float(self.tracks[self.current_index].get("duration", 0.0))
@@ -2448,7 +2733,7 @@ class SectionBarOverlay(tk.Toplevel):
         lane_height = max(1, y1 - y0)
         compact = lane_height < 115
         very_compact = lane_height < 90
-        horizontal_pad = 8 if compact else 12
+        horizontal_pad = 0 if deck_id is not None else (8 if compact else 12)
         bar_x0, bar_x1 = x0 + horizontal_pad, max(x0 + horizontal_pad + 1, x1 - horizontal_pad)
         base_top = y0 + (15 if compact else 25)
         base_bottom = max(base_top + (16 if compact else 30), y1 - (20 if compact else 32))
@@ -2461,14 +2746,32 @@ class SectionBarOverlay(tk.Toplevel):
         target_span = max(10.0, base_span * visual_scale)
         top = max(y0 + (11 if compact else 17), base_mid - (target_span / 2.0))
         bottom = min(y1 - (3 if compact else 17), base_mid + (target_span / 2.0))
+        if deck_id is not None:
+            top = max(top, y0 + (29 if very_compact else 31))
         if bottom - top < 10:
             bottom = min(y1 - 3, top + 10)
-        display_title = lane_title
-        if self.deck_filter is None and item and item.get("filepath"):
-            display_title += f"  —  {os.path.basename(item['filepath'])}"
-        if not very_compact or self.deck_filter is None:
-            title_size = 10 if self.deck_filter is None else max(8, min(11, round(9 * visual_scale)))
-            self.canvas.create_text(bar_x0, y0 + (4 if very_compact else (5 if compact else 8)), anchor="w", text=display_title, fill="#d4d4d8", font=("Segoe UI", title_size, "bold"))
+        title_y = y0 + (4 if very_compact else (5 if compact else 8))
+        show_title = not very_compact or self.deck_filter is None
+        title_size = 10 if self.deck_filter is None else max(8, min(11, round(9 * visual_scale)))
+        title_width = len(lane_title) * title_size * 0.62
+        header_tag = f"lane-header-{deck_id if deck_id is not None else 'preview'}"
+        if show_title:
+            self.canvas.create_text(bar_x0, title_y, anchor="w", text=lane_title, fill="#d4d4d8", font=("Segoe UI", title_size, "bold"), tags=(header_tag,))
+        if deck_id is not None:
+            state = next((entry for entry in self.vdj_states if entry.get("deck") == deck_id), None)
+            playing = bool(state and state.get("playing"))
+            control_tag = f"deck-control-{deck_id}"
+            control_width = 40 if not very_compact else 34
+            control_left = bar_x0 + (title_width + 8 if show_title else 0)
+            control_right = min(bar_x1, control_left + control_width)
+            control_top = y0 + 1
+            control_bottom = control_top + (22 if very_compact else 26)
+            self.canvas.create_rectangle(control_left, control_top, control_right, control_bottom, fill="#18181b", outline="#52525b", tags=(control_tag,))
+            self.canvas.create_text((control_left + control_right) / 2, (control_top + control_bottom) / 2, text="II" if playing else ">", fill="#fafafa", font=("Segoe UI", 9, "bold"), tags=(control_tag,))
+            if self.deck_filter is None and item and item.get("filepath"):
+                self.canvas.create_text(control_right + 8, title_y, anchor="w", text=f"—  {os.path.basename(item['filepath'])}", fill="#a1a1aa", font=("Segoe UI", max(7, title_size - 1), "normal"), tags=(header_tag,))
+        elif item and item.get("filepath") and show_title:
+            self.canvas.create_text(bar_x0 + title_width + 10, title_y, anchor="w", text=f"—  {os.path.basename(item['filepath'])}", fill="#a1a1aa", font=("Segoe UI", max(7, title_size - 1), "normal"), tags=(header_tag,))
         if not item or not item.get("cues"):
             self.canvas.create_text(x0 + width / 2, (top + bottom) / 2, text="No analyzed cues for this loaded track", fill="#52525b", font=("Segoe UI", 9))
             return
@@ -2481,9 +2784,12 @@ class SectionBarOverlay(tk.Toplevel):
             return
         view_end = min(duration, view_start + view_duration)
         bar_width = bar_x1 - bar_x0
+        overscan_seconds = (8.0 / max(1.0, bar_width)) * view_duration
+        render_start = max(0.0, view_start - overscan_seconds)
+        render_end = min(duration, view_end + overscan_seconds)
         def draw_region(region_start, region_end, label, color, index, draw_marker):
-            visible_start = max(region_start, view_start)
-            visible_end = min(region_end, view_end)
+            visible_start = max(region_start, render_start)
+            visible_end = min(region_end, render_end)
             if visible_end <= visible_start:
                 return
             sx = bar_x0 + ((visible_start - view_start) / view_duration) * bar_width
@@ -2491,51 +2797,56 @@ class SectionBarOverlay(tk.Toplevel):
             self.canvas.create_rectangle(sx, top, ex, bottom, fill=self._shade(color), outline=color, width=1)
             waveform = item.get("waveform")
             mid = (top + bottom) / 2
-            max_half = max(3.0, (bottom - top) * 0.46)
+            max_half = max(3.0, (bottom - top) * 0.40)
             flat_bottom = self.cfg.get("vdj_waveform_style", "Centered") == "Flat bottom"
             if waveform:
-                bar_count = max(1, int((ex - sx) / 3.0))
-                full_start = max(0.0, min(1.0, visible_start / duration))
-                full_end = max(0.0, min(1.0, visible_end / duration))
-                source_start = int(full_start * (len(waveform) - 1))
-                source_end = max(source_start + 1, int(full_end * len(waveform)))
-                for bar in range(bar_count):
-                    f0 = source_start + int((bar / bar_count) * (source_end - source_start))
-                    f1 = source_start + int(((bar + 1) / bar_count) * (source_end - source_start))
-                    if f1 <= f0:
-                        f1 = min(len(waveform), f0 + 1)
+                slot_seconds = max(0.001, (view_duration / max(1.0, bar_width)) * 5.0)
+                first_slot = max(0, int(np.floor(visible_start / slot_seconds)))
+                last_slot = int(np.ceil(visible_end / slot_seconds))
+                waveform_last = max(0, len(waveform) - 1)
+                for slot in range(first_slot, last_slot):
+                    slot_start = slot * slot_seconds
+                    slot_end = min(duration, slot_start + slot_seconds)
+                    bar_time = (slot_start + slot_end) / 2.0
+                    if bar_time < visible_start or bar_time >= visible_end or slot_end <= 0:
+                        continue
+                    f0 = max(0, min(waveform_last, int((slot_start / duration) * waveform_last)))
+                    f1 = max(f0 + 1, min(len(waveform), int((slot_end / duration) * len(waveform))))
                     amplitude = max(waveform[f0:f1]) if f1 > f0 else 0.0
-                    half = max(2.0, float(amplitude) * max_half)
-                    gx = sx + ((bar + 0.5) / bar_count) * (ex - sx)
-                    if flat_bottom:
-                        peak_top = max(top, bottom - (half * 2.0))
-                        self.canvas.create_line(gx, peak_top, gx, bottom, fill=self._shade(color, 0.92), width=2)
-                    else:
-                        self.canvas.create_line(gx, mid - half, gx, mid + half, fill=self._shade(color, 0.92), width=2)
+                    lifted = float(amplitude) ** 0.75
+                    half = min(max_half, max(2.0, lifted * max_half))
+                    gx = bar_x0 + ((bar_time - view_start) / view_duration) * bar_width
+                    peak_top = max(top, bottom - (half * 2.0)) if flat_bottom else mid - half
+                    peak_bottom = bottom if flat_bottom else mid + half
+                    self.canvas.create_line(gx, peak_top, gx, peak_bottom, fill=self._shade(color, 0.38), width=4, capstyle="round")
+                    self.canvas.create_line(gx, peak_top, gx, peak_bottom, fill=color, width=3, capstyle="round")
             else:
                 for gx in range(int(sx + 5), int(ex), 8):
                     phase = ((gx - int(sx)) * 7 + index * 11) % 17
                     half = max(3, min(max_half, 4 + phase * 0.32))
                     if flat_bottom:
-                        self.canvas.create_line(gx, max(top, bottom - (half * 2.0)), gx, bottom, fill=self._shade(color, 0.72))
+                        self.canvas.create_line(gx, max(top, bottom - (half * 2.0)), gx, bottom, fill=color, width=2, capstyle="round")
                     else:
-                        self.canvas.create_line(gx, mid - half, gx, mid + half, fill=self._shade(color, 0.72))
+                        self.canvas.create_line(gx, mid - half, gx, mid + half, fill=color, width=2, capstyle="round")
             if draw_marker:
                 marker_y = top - 6
                 marker_tag = f"cue-marker-{deck_id}-{index}" if deck_id is not None else f"cue-marker-preview-{index}"
                 self.canvas.create_polygon(sx, marker_y, sx - 5, marker_y - 7, sx + 5, marker_y - 7, fill=color, outline="", tags=(marker_tag,))
                 self.canvas.create_line(sx, marker_y, sx, bottom, fill=color, width=2, tags=(marker_tag,))
-            available = ex - sx
-            if available >= 24:
+            visible_left = max(bar_x0, sx)
+            visible_right = min(bar_x1, ex)
+            available = visible_right - visible_left
+            label_x = (sx + ex) / 2.0
+            if available >= 24 and label and bar_x0 <= label_x <= bar_x1:
                 shown = label if available >= len(label) * 7 else label[:max(2, int(available / 7) - 1)] + "..."
                 label_size = max(10, min(16, round((12 if very_compact else (13 if compact else 14)) * visual_scale)))
-                self.canvas.create_text(sx + 3, bottom + (8 if compact else 11), anchor="w", text=shown, fill=color, font=("Segoe UI", label_size, "bold"))
+                self.canvas.create_text(label_x, bottom + (8 if compact else 11), anchor="center", text=shown, fill=color, font=("Segoe UI", label_size, "bold"))
 
         if cues[0][0] > 0:
             draw_region(0.0, cues[0][0], "", "#52525B", -1, False)
         for i, (start, label, color) in enumerate(cues):
             section_end = cues[i + 1][0] if i + 1 < len(cues) else duration
-            draw_region(start, section_end, label, color, i, view_start <= start <= view_end)
+            draw_region(start, section_end, label, color, i, render_start <= start <= render_end)
 
         previous_cues = [cue for cue in cues if cue[0] < view_start]
         upcoming_cues = [cue for cue in cues if cue[0] > view_end]
@@ -2544,14 +2855,10 @@ class SectionBarOverlay(tk.Toplevel):
             _, label, color = previous_cues[-1]
             self.canvas.create_polygon(bar_x0, top, bar_x0 + 7, edge_y, bar_x0, bottom, fill=color, outline="")
             self.canvas.create_line(bar_x0 + 1, top - 6, bar_x0 + 1, bottom, fill=color, width=2)
-            if not very_compact:
-                self.canvas.create_text(bar_x0 + 4, top + max(5, 8), anchor="w", text=label, fill=color, font=("Segoe UI", max(6, 7), "bold"))
         if upcoming_cues:
             _, label, color = upcoming_cues[0]
             self.canvas.create_polygon(bar_x1, top, bar_x1 - 7, edge_y, bar_x1, bottom, fill=color, outline="")
             self.canvas.create_line(bar_x1 - 1, top - 6, bar_x1 - 1, bottom, fill=color, width=2)
-            if not very_compact:
-                self.canvas.create_text(bar_x1 - 4, top + max(5, 8), anchor="e", text=label, fill=color, font=("Segoe UI", max(6, 7), "bold"))
 
         bpm = float(item.get("bpm", 0.0) or 0.0)
         grid_anchor = item.get("grid_anchor")
@@ -2561,15 +2868,15 @@ class SectionBarOverlay(tk.Toplevel):
             beat_stride = 1
             while beat_pixels * beat_stride < 4.0 and beat_stride < 16:
                 beat_stride *= 2
-            first_beat = int(np.ceil((view_start - float(grid_anchor)) / (beat_seconds * beat_stride)))
+            first_beat = int(np.ceil((render_start - float(grid_anchor)) / (beat_seconds * beat_stride)))
             beat_number = first_beat * beat_stride
             cue_index = 0
             line_weight = max(1, min(3, int(self.cfg.get("vdj_beat_line_weight", 1))))
             while True:
                 beat_time = float(grid_anchor) + (beat_number * beat_seconds)
-                if beat_time > view_end:
+                if beat_time > render_end:
                     break
-                if beat_time >= view_start:
+                if beat_time >= render_start:
                     while cue_index + 1 < len(cues) and cues[cue_index + 1][0] <= beat_time:
                         cue_index += 1
                     region_color = cues[0][2] if cues else "#333333"
@@ -2603,8 +2910,10 @@ class SectionBarOverlay(tk.Toplevel):
                 }
         if not compact or lane_height >= 88:
             time_y = y1 - (4 if compact else 7)
-            self.canvas.create_text(bar_x0, time_y, anchor="w", text=self._time_text(view_start), fill="#71717a", font=("Segoe UI", 6 if compact else 7))
-            self.canvas.create_text(bar_x1, time_y, anchor="e", text=self._time_text(view_end), fill="#71717a", font=("Segoe UI", 6 if compact else 7))
+            self.canvas.create_text(bar_x0, time_y, anchor="w", text=self._time_text(view_start), fill="#71717a", font=("Segoe UI", 6 if compact else 7), tags=(header_tag,))
+            self.canvas.create_text(bar_x1, time_y, anchor="e", text=self._time_text(view_end), fill="#71717a", font=("Segoe UI", 6 if compact else 7), tags=(header_tag,))
+        if deck_id is not None:
+            self.canvas.tag_raise(f"deck-control-{deck_id}")
 
     def draw(self):
         if not self.winfo_exists() or not hasattr(self, "canvas"):
@@ -2636,7 +2945,8 @@ class SectionBarOverlay(tk.Toplevel):
                 )
                 for item_id in set(self.canvas.find_all()) - before_items:
                     tags = self.canvas.gettags(item_id)
-                    if not any(tag.startswith("playhead-") for tag in tags):
+                    is_static = any(tag.startswith("playhead-") or tag.startswith("deck-control-") or tag.startswith("lane-header-") for tag in tags)
+                    if not is_static:
                         self.canvas.addtag_withtag(f"lane-scene-{state['deck']}", item_id)
                 if self.drag_cue_deck == state["deck"] and self.drag_preview_position is not None:
                     geometry = self.playhead_geometry.get(state["deck"])
@@ -2764,7 +3074,7 @@ class AutoCueApp:
             overlay_row, text="Overlay always on top", variable=self.overlay_topmost_var,
             command=self.save_overlay_display_settings,
         ).pack(side="right")
-        self.overlay_snap_cues_var = tk.BooleanVar(value=bool(self.cfg.get("vdj_snap_cue_edits", True)))
+        self.overlay_snap_cues_var = tk.BooleanVar(value=bool(self.cfg.get("vdj_snap_cue_edits", False)))
         ttk.Checkbutton(
             overlay_row, text="Snap cue edits to beat grid", variable=self.overlay_snap_cues_var,
             command=self.save_overlay_display_settings,
@@ -2830,6 +3140,7 @@ class AutoCueApp:
         self.overlay_zoom_deck_box = ttk.Combobox(os2, textvariable=self.overlay_zoom_deck_var, values=[str(i) for i in range(1, int(self.overlay_decks_var.get()) + 1)], state="readonly", width=3)
         self.overlay_zoom_deck_box.pack(side="left")
         self.overlay_zoom_deck_box.bind("<<ComboboxSelected>>", lambda _e: self.load_overlay_zoom())
+        self.overlay_zoom_deck_box.configure(postcommand=self.refresh_overlay_zoom_decks)
         levels = self.cfg.get("vdj_zoom_levels", {})
         if not isinstance(levels, dict):
             levels = {}
@@ -2918,6 +3229,17 @@ class AutoCueApp:
                 overlay.apply_settings(self.cfg, restart=False)
             self.log("Saved custom cue labels and colors to config.json.")
         CueEditorDialog(self.root, self.cfg, _after_save)
+
+    def refresh_overlay_zoom_decks(self):
+        try:
+            deck_count = max(1, min(4, int(self.overlay_decks_var.get() or 2)))
+        except ValueError:
+            deck_count = max(1, min(4, int(self.cfg.get("vdj_deck_count", 2))))
+        deck_values = [str(index) for index in range(1, deck_count + 1)]
+        self.overlay_zoom_deck_box.configure(values=deck_values)
+        if self.overlay_zoom_deck_var.get() not in deck_values:
+            self.overlay_zoom_deck_var.set(str(self.deck_filter) if getattr(self, "deck_filter", None) in range(1, deck_count + 1) else "1")
+            self.load_overlay_zoom()
 
     def save_overlay_connection_settings(self):
         try:
