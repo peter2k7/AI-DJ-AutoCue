@@ -245,7 +245,7 @@ def load_config():
                 "export_stems", "export_mp3_stems", "vdj_sync_overlay",
                 "vdj_deck_count", "vdj_layout", "vdj_opacity", "vdj_zoom_levels",
                 "vdj_scale_levels", "vdj_waveform_style", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_snap_cue_edits", "vdj_split_ratio",
-                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots",
+                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_auto_turbo", "vdj_auto_generated",
             ):
                 if opt_key in data:
                     cfg[opt_key] = data[opt_key]
@@ -1569,9 +1569,10 @@ def read_vdj_section_track(filepath):
 
 
 class SectionBarOverlay(tk.Toplevel):
-    def __init__(self, parent, tracks, on_close, cfg, deck_filter=None):
+    def __init__(self, parent, tracks, on_close, cfg, deck_filter=None, on_track_loaded=None):
         super().__init__(parent)
         self.deck_filter = deck_filter
+        self.on_track_loaded = on_track_loaded
         self.title(f"AI DJ Deck {deck_filter} Section Bar" if deck_filter else "AI DJ Section Bar")
         self.geometry("980x280")
         self.minsize(560, 240)
@@ -1823,6 +1824,7 @@ class SectionBarOverlay(tk.Toplevel):
             cycle_started = time.monotonic()
             try:
                 states = []
+                loaded_changes = []
                 track_changed = False
                 play_changed = False
                 for deck in deck_numbers:
@@ -1851,7 +1853,9 @@ class SectionBarOverlay(tk.Toplevel):
                         meta = (current_path, duration_sec, time.monotonic(), track)
                         metadata[deck] = meta
                         old_meta = previous.get(deck, {}).get("filepath") if previous.get(deck) else None
-                        track_changed = track_changed or current_path != old_meta
+                        if current_path != old_meta and current_path:
+                            track_changed = True
+                            loaded_changes.append((deck, current_path, track))
 
                     filepath, duration_sec, _, track = meta
                     elapsed_time = self._vdj_query(port, token, f"deck {deck} get_time elapsed")
@@ -1950,6 +1954,9 @@ class SectionBarOverlay(tk.Toplevel):
                 self.vdj_states = states
                 if track_changed or play_changed:
                     self.after(0, self.draw)
+                if self.on_track_loaded and loaded_changes:
+                    for deck, filepath, track in loaded_changes:
+                        self.after(0, lambda d=deck, path=filepath, loaded_track=track: self.on_track_loaded(d, path, loaded_track))
                 for state in states:
                     self._sync_pad_styles_if_needed(state)
                 now = time.monotonic()
@@ -2113,6 +2120,12 @@ class SectionBarOverlay(tk.Toplevel):
         override_key = os.path.normcase(os.path.abspath(track["filepath"]))
         self.cue_overrides.pop(override_key, None)
         self.cue_slot_overrides.pop(override_key, None)
+        auto_generated = self.cfg.get("vdj_auto_generated", {})
+        if isinstance(auto_generated, dict):
+            for saved_path in list(auto_generated):
+                if os.path.normcase(os.path.abspath(str(saved_path))) == override_key:
+                    auto_generated.pop(saved_path, None)
+                    save_config(self.cfg)
         stored = self.cfg.get("vdj_cue_overrides", {})
         stored_slots = self.cfg.get("vdj_cue_slots", {})
         changed = False
@@ -2275,17 +2288,22 @@ class SectionBarOverlay(tk.Toplevel):
     def _sync_track_cues_to_vdj(self, deck, track, clear=False):
         port = int(self.vdj_port_var.get())
         token = self.vdj_token_var.get().strip()
-        commands = []
         if clear:
-            commands.append(" & ".join(f"deck {deck} delete_cue {index}" for index in range(12, 0, -1)))
+            clear_script = " & ".join(f"deck {deck} delete_cue {index}" for index in range(12, 0, -1))
+            response = self._vdj_execute(port, token, clear_script).strip().lower()
+            if response == "false":
+                raise RuntimeError("VirtualDJ rejected clearing existing cues")
+        commands = []
         for slot, (position, name, color) in self._resolved_track_cues_with_slots(track):
             commands.append(
                 f"deck {deck} set_cue {slot} {int(round(float(position) * 1000.0))}ms & "
                 f"cue_name {slot} {self._vdj_string(name)} & "
                 f"cue_color {slot} {self._vdj_string(color)}"
             )
-        if commands:
-            self._vdj_execute(port, token, " & ".join(commands))
+        for command in commands:
+            response = self._vdj_execute(port, token, command).strip().lower()
+            if response == "false":
+                raise RuntimeError("VirtualDJ rejected writing cue points")
 
     def _sync_pad_styles_if_needed(self, state):
         track = state.get("track")
@@ -2321,7 +2339,7 @@ class SectionBarOverlay(tk.Toplevel):
                 ]
                 if commands:
                     self._vdj_execute(port, token, " & ".join(commands))
-            except (OSError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError):
+            except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError):
                 self.pad_style_syncs.pop(sync_key, None)
 
         threading.Thread(target=commit, daemon=True).start()
@@ -2363,7 +2381,7 @@ class SectionBarOverlay(tk.Toplevel):
             try:
                 self._sync_track_cues_to_vdj(deck, snapshot, clear=clear)
                 self.after(0, lambda: self.draw_status(f"Deck {deck} cues synchronized"))
-            except (OSError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
+            except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
                 self.after(0, lambda message=str(exc): self.draw_status(f"Cue update failed: {message}"))
 
         self.cue_sync_pool.submit(commit)
@@ -2980,6 +2998,7 @@ class AutoCueApp:
         self.section_overlay = None
         self.section_overlays = []
         self.overlay_tracks = []
+        self.auto_turbo_inflight = set()
         self.training_mode_var = None
         self.training_scopes = []
 
@@ -3069,6 +3088,11 @@ class AutoCueApp:
             overlay_row, text="Show live section-bar companion overlay",
             variable=self.overlay_var, command=self.toggle_section_overlay,
         ).pack(side="left")
+        self.overlay_auto_turbo_var = tk.BooleanVar(value=bool(self.cfg.get("vdj_auto_turbo", False)))
+        ttk.Checkbutton(
+            overlay_row, text="Auto Turbo on uncued load",
+            variable=self.overlay_auto_turbo_var, command=self.save_overlay_display_settings,
+        ).pack(side="left", padx=(12, 0))
         self.overlay_topmost_var = tk.BooleanVar(value=bool(self.cfg.get("vdj_topmost", True)))
         ttk.Checkbutton(
             overlay_row, text="Overlay always on top", variable=self.overlay_topmost_var,
@@ -3270,6 +3294,7 @@ class AutoCueApp:
         self.cfg["vdj_poll_hz"] = max(30, min(60, int(self.overlay_poll_hz_var.get())))
         self.cfg["vdj_waveform_style"] = self.overlay_waveform_style_var.get()
         self.cfg["vdj_snap_cue_edits"] = bool(self.overlay_snap_cues_var.get())
+        self.cfg["vdj_auto_turbo"] = bool(self.overlay_auto_turbo_var.get())
         self.cfg["vdj_beat_marks"] = bool(self.overlay_beat_marks_var.get())
         self.cfg["vdj_beat_line_weight"] = max(1, min(3, int(self.overlay_beat_weight_var.get())))
         save_config(self.cfg)
@@ -3389,6 +3414,7 @@ class AutoCueApp:
                 lambda closed_deck=deck: self._section_overlay_closed(closed_deck),
                 self.cfg,
                 deck,
+                self.handle_vdj_track_loaded,
             )
             self.section_overlays.append((deck, overlay))
         self.section_overlay = self.section_overlays[0][1] if self.section_overlays else None
@@ -3427,6 +3453,98 @@ class AutoCueApp:
             self.open_section_overlay()
         for _deck, overlay in self._active_section_overlays():
             overlay.add_track(track)
+
+    def handle_vdj_track_loaded(self, deck, filepath, loaded_track=None):
+        if not self.overlay_auto_turbo_var.get() or not filepath or not os.path.isfile(filepath):
+            return
+        key = os.path.normcase(os.path.abspath(filepath))
+        existing_cues = list(loaded_track.get("cues", [])) if isinstance(loaded_track, dict) else []
+        auto_generated = self.cfg.get("vdj_auto_generated", {})
+        is_auto_generated = isinstance(auto_generated, dict) and any(
+            os.path.normcase(os.path.abspath(str(saved_path))) == key
+            for saved_path in auto_generated
+        )
+        if existing_cues:
+            if is_auto_generated:
+                for _overlay_deck, overlay in self._active_section_overlays():
+                    state = next((item for item in overlay.vdj_states if item.get("deck") == deck), None)
+                    if state is not None and os.path.normcase(os.path.abspath(str(state.get("filepath", "")))) == key:
+                        overlay._queue_cue_sync(deck, loaded_track, clear=False)
+            return
+        if key in self.auto_turbo_inflight:
+            return
+        for track in self.overlay_tracks:
+            if os.path.normcase(os.path.abspath(str(track.get("filepath", "")))) == key and track.get("cues"):
+                return
+        configured_overrides = self.cfg.get("vdj_cue_overrides", {})
+        if isinstance(configured_overrides, dict):
+            for saved_path, saved_cues in configured_overrides.items():
+                if os.path.normcase(os.path.abspath(str(saved_path))) == key and saved_cues:
+                    return
+        try:
+            if str(self.sbtn["state"]) == "disabled":
+                return
+            max_minutes = max(0.0, float(self.max_min_var.get().strip() or 0))
+        except (ValueError, tk.TclError):
+            max_minutes = float(self.cfg.get("max_minutes", 15.0) or 0.0)
+
+        bpm = float((loaded_track or {}).get("bpm", 0.0) or 0.0)
+        grid_anchor = (loaded_track or {}).get("grid_anchor")
+        self.auto_turbo_inflight.add(key)
+        self.log(f"Auto Turbo: scanning newly loaded uncued track on Deck {deck}: {os.path.basename(filepath)}")
+
+        def publish(cues, duration):
+            track = {
+                "filepath": filepath,
+                "cues": cues,
+                "duration": duration,
+                "bpm": bpm,
+                "grid_anchor": grid_anchor,
+            }
+            self.publish_overlay_track(filepath, cues, duration, bpm, grid_anchor)
+            auto_generated = self.cfg.get("vdj_auto_generated")
+            if not isinstance(auto_generated, dict):
+                auto_generated = {}
+                self.cfg["vdj_auto_generated"] = auto_generated
+            auto_generated[str(filepath)] = True
+            save_config(self.cfg)
+            synced_decks = []
+            for _overlay_deck, overlay in self._active_section_overlays():
+                for state in overlay.vdj_states:
+                    if os.path.normcase(os.path.abspath(str(state.get("filepath", "")))) != key:
+                        continue
+                    active_deck = int(state.get("deck", 0))
+                    if active_deck in synced_decks:
+                        continue
+                    state["track"] = track
+                    overlay._queue_cue_sync(active_deck, track, clear=False)
+                    synced_decks.append(active_deck)
+            deck_label = ", ".join(str(item) for item in synced_decks) or str(deck)
+            self.log(f"Auto Turbo: Deck {deck_label} received {len(cues)} cues for {os.path.basename(filepath)}")
+
+        def run():
+            try:
+                metadata = get_audio_meta(filepath)
+                duration = float(metadata.get("duration", 0.0) or (loaded_track or {}).get("duration", 0.0) or 0.0)
+                if max_minutes > 0 and duration > max_minutes * 60.0:
+                    self.log(f"Auto Turbo: skipped {os.path.basename(filepath)} ({duration / 60.0:.1f} min exceeds limit)")
+                    return
+                result, audio_cache = turbo_analyze_track(filepath, device=COMPUTE_DEVICE, bpm=bpm, grid_anchor=grid_anchor)
+                if result is None or not result.segments:
+                    raise RuntimeError("Turbo returned no segments")
+                if duration <= 0 and audio_cache is not None:
+                    wav, sr = audio_cache
+                    duration = float(wav.shape[-1]) / float(sr)
+                cues = refine_labels(result.segments, self.cfg["cues"], "turbo")[:12]
+                if not cues:
+                    raise RuntimeError("Turbo returned no cue points")
+                self.root.after(0, lambda: publish(list(cues), duration))
+            except Exception as exc:
+                self.root.after(0, lambda message=str(exc): self.log(f"Auto Turbo failed for {os.path.basename(filepath)}: {message}"))
+            finally:
+                self.auto_turbo_inflight.discard(key)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def toggle_training_mode(self):
         self.sbtn.config(text="Train Turbo from selected cues" if self.training_mode_var.get() else "Start AI Cue Scan")
