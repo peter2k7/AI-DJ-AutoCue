@@ -16,7 +16,7 @@ echo "[1/4] Checking FFmpeg..."
 if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -f "/opt/homebrew/bin/ffmpeg" ] && [ ! -f "/usr/local/bin/ffmpeg" ]; then
     if command -v brew >/dev/null 2>&1; then
         echo "  -> Installing FFmpeg via Homebrew..."
-        brew install ffmpeg
+        brew install ffmpeg mpv
     else
         echo "[WARNING] Homebrew not found. Please install FFmpeg manually: brew install ffmpeg"
     fi

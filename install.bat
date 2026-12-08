@@ -15,6 +15,7 @@ if %errorlevel% neq 0 (
 
 echo [1/4] Installing FFmpeg via Windows Package Manager...
 winget install --id Gyan.FFmpeg -e --accept-package-agreements --accept-source-agreements
+winget install --id shinchiro.mpv -e --accept-package-agreements --accept-source-agreements
 
 echo.
 echo [2/4] Creating short virtual environment at C:\vdj-ai...

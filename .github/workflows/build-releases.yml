@@ -36,11 +36,27 @@ jobs:
           pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mutagen numpy scipy tkinterdnd2
 
 
+      - name: Download portable mpv for Windows
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-x86_64-.*\.7z$' -and $_.name -notmatch '^mpv-dev-' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { throw "No Windows x86_64 mpv build found" }
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv.7z
+          & 7z x mpv.7z -ompv-portable -y | Out-Null
+          $mpv = Get-ChildItem -Path mpv-portable -Filter mpv.exe -Recurse | Select-Object -First 1
+          if (-not $mpv) { throw "mpv.exe missing from archive" }
+          $mpvDll = Join-Path $mpv.DirectoryName "d3dcompiler_43.dll"
+          if (-not (Test-Path $mpvDll)) { throw "d3dcompiler_43.dll missing from mpv archive" }
+          "MPV_PATH=$($mpv.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MPV_DLL_PATH=$mpvDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build Windows executable with PyInstaller
         shell: pwsh
         run: |
           $ffmpegPath = (Get-Command ffmpeg.exe).Source
-          $ffplayPath = Join-Path (Split-Path $ffmpegPath) "ffplay.exe"
+          $mpvPath = $env:MPV_PATH
+          $mpvDllPath = $env:MPV_DLL_PATH
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
           pyinstaller --noconfirm --clean --windowed --onedir `
             --name "AI-DJ-AutoCue" `
@@ -60,7 +76,8 @@ jobs:
             --hidden-import "scipy.ndimage" `
             --hidden-import "tkinter.colorchooser" `
             --add-binary "$ffmpegPath;." `
-            --add-binary "$ffplayPath;." `
+            --add-binary "$mpvPath;." `
+            --add-binary "$mpvDllPath;." `
             $cuenetArg `
             gui_autocue.py
           Compress-Archive -Path "dist\AI-DJ-AutoCue\*" -DestinationPath "AI-DJ-AutoCue-Windows-x64.zip"
@@ -83,8 +100,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install FFmpeg via Homebrew
-        run: brew install ffmpeg
+      - name: Install FFmpeg and mpv via Homebrew
+        run: brew install ffmpeg mpv
 
       - name: Install Python dependencies
         run: |
@@ -94,7 +111,7 @@ jobs:
       - name: Build macOS .app bundle with PyInstaller
         run: |
           FFMPEG_PATH=$(which ffmpeg)
-          FFPLAY_PATH=$(which ffplay)
+          MPV_PATH=$(which mpv)
           CUENET_ARG=""
           if [ -f "turbo_cuenet.pt" ]; then CUENET_ARG="--add-data=turbo_cuenet.pt:."; fi
           pyinstaller --noconfirm --clean --windowed --onedir \
@@ -111,7 +128,7 @@ jobs:
             --hidden-import "scipy.ndimage" \
             --hidden-import "tkinter.colorchooser" \
             --add-binary "$FFMPEG_PATH:." \
-            --add-binary "$FFPLAY_PATH:." \
+            --add-binary "$MPV_PATH:." \
             $CUENET_ARG \
             gui_autocue.py
           ditto -c -k --sequesterRsrc --keepParent "dist/AI-DJ-AutoCue.app" "AI-DJ-AutoCue-macOS-arm64.zip"

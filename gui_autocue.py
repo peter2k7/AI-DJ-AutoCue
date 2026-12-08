@@ -2,6 +2,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
+import socket
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ try:
 except Exception:
     DND_FILES = None
     TkinterDnD = None
+
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -109,26 +111,35 @@ def find_ffmpeg():
                 return mac_path
     return "ffmpeg"
 
-def find_ffplay():
+def find_mpv():
     if getattr(sys, "frozen", False):
-        bundled = os.path.join(sys._MEIPASS, "ffplay.exe" if os.name == "nt" else "ffplay")
+        bundled = os.path.join(sys._MEIPASS, "mpv.exe" if os.name == "nt" else "mpv")
         if os.path.exists(bundled):
             return bundled
     if os.name == "nt":
-        ff = glob.glob(
-            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffplay.exe"),
-            recursive=True,
+        direct_paths = (
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "MPV Player", "mpv.exe"),
+            os.path.join(os.environ.get("ProgramW6432", r"C:\Program Files"), "mpv", "mpv.exe"),
         )
-        if ff:
-            return ff[0]
+        for path in direct_paths:
+            if os.path.exists(path):
+                return path
+        for root in (
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\mpv"),
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+        ):
+            found = glob.glob(os.path.join(root, "**", "mpv.exe"), recursive=True)
+            if found:
+                return found[0]
     else:
-        for mac_path in ("/opt/homebrew/bin/ffplay", "/usr/local/bin/ffplay"):
-            if os.path.exists(mac_path):
-                return mac_path
-    return shutil.which("ffplay") or "ffplay"
+        for path in ("/opt/homebrew/bin/mpv", "/usr/local/bin/mpv"):
+            if os.path.exists(path):
+                return path
+    return shutil.which("mpv") or "mpv"
 
 FFMPEG_BIN = find_ffmpeg()
-FFPLAY_BIN = find_ffplay()
+MPV_BIN = find_mpv()
 _DECODE_CACHE = {}
 _DECODE_LOCK = threading.Lock()
 _PREFETCH_POOL = ThreadPoolExecutor(max_workers=2)
@@ -270,7 +281,7 @@ def load_config():
                 "export_stems", "export_mp3_stems", "vdj_sync_overlay",
                 "vdj_deck_count", "vdj_layout", "vdj_opacity", "vdj_opacity_levels", "vdj_zoom_levels",
                 "vdj_scale_levels", "vdj_waveform_style", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_snap_cue_edits", "vdj_split_ratio",
-                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode",
+                "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode", "vdj_player_volume",
             ):
                 if opt_key in data:
                     cfg[opt_key] = data[opt_key]
@@ -1657,9 +1668,13 @@ class SectionBarOverlay(tk.Toplevel):
         self.on_player_export = on_player_export
         self.player_mode = bool(cfg.get("vdj_player_mode", False))
         self.local_player = None
-        self.local_player_processes = []
+        self.local_player_ipc = None
+        self.local_player_io = None
         self.local_player_lock = threading.RLock()
+        self.local_player_ipc_write_lock = threading.Lock()
+        self.local_player_ipc_stop = threading.Event()
         self.local_player_playing = False
+        self.local_player_volume = max(0.0, min(1.0, float(cfg.get("vdj_player_volume", 0.85))))
         self.local_player_path = ""
         self.local_play_start_position = 0.0
         self.local_play_started_at = 0.0
@@ -1789,74 +1804,141 @@ class SectionBarOverlay(tk.Toplevel):
 
     def _close_local_player(self):
         with self.local_player_lock:
-            processes = list(self.local_player_processes)
-            if self.local_player is not None and self.local_player not in processes:
-                processes.append(self.local_player)
+            io = self.local_player_io
+            process = self.local_player
+            self.local_player_ipc_stop.set()
+            self.local_player_io = None
             self.local_player = None
             self.local_player_playing = False
-            for process in processes:
-                if process is not None and process.poll() is None:
-                    try:
-                        process.terminate()
-                        process.wait(timeout=1.0)
-                    except Exception:
-                        pass
-            self.local_player_processes = []
+            if io is not None:
+                try:
+                    self._mpv_command("quit", io=io)
+                except Exception:
+                    pass
+                try:
+                    if isinstance(io, int):
+                        os.close(io)
+                    else:
+                        io.close()
+                except Exception:
+                    pass
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=1.0)
+                except Exception:
+                    pass
             self.local_player_path = ""
 
-    def _restart_local_playback(self, position):
-        with self.local_player_lock:
-            self._stop_local_playback(preserve_position=False)
-            track = self.vdj_states[0].get("track") if self.vdj_states else None
-            if track is None:
+    def _connect_mpv_ipc(self):
+        for _attempt in range(50):
+            try:
+                if os.name == "nt":
+                    self.local_player_io = os.open(self.local_player_ipc, os.O_RDWR | os.O_BINARY)
+                    os.set_blocking(self.local_player_io, False)
+                else:
+                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    client.connect(self.local_player_ipc)
+                    self.local_player_io = client
+                self.local_player_ipc_stop.clear()
+                threading.Thread(target=self._drain_mpv_ipc, daemon=True).start()
                 return
-            filepath = str(track.get("filepath", ""))
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                time.sleep(0.05)
+        raise RuntimeError("MPV IPC server did not become ready")
+
+    def _drain_mpv_ipc(self):
+        while not self.local_player_ipc_stop.is_set():
+            connection = self.local_player_io
+            if connection is None:
+                break
+            try:
+                if os.name == "nt":
+                    data = os.read(connection, 8192)
+                else:
+                    data = connection.recv(8192)
+                if not data:
+                    break
+            except BlockingIOError:
+                time.sleep(0.005)
+                continue
+            except (OSError, ValueError):
+                break
+
+    def _mpv_command(self, *arguments, io=None):
+        connection = io if io is not None else self.local_player_io
+        if connection is None:
+            raise RuntimeError("MPV player is not connected")
+        payload = (json.dumps({"command": list(arguments)}, separators=(",", ":")) + "\n").encode("utf-8")
+        with self.local_player_ipc_write_lock:
+            if os.name == "nt":
+                remaining = payload
+                deadline = time.monotonic() + 0.05
+                while remaining:
+                    try:
+                        written = os.write(connection, remaining)
+                        remaining = remaining[written:]
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            return
+                        time.sleep(0.002)
+            else:
+                connection.sendall(payload)
+
+    def _ensure_local_mpv_player(self, filepath):
+        with self.local_player_lock:
+            if self.local_player is not None and self.local_player.poll() is None:
+                if self.local_player_path != filepath:
+                    self._mpv_command("loadfile", filepath, "replace")
+                    self._mpv_command("set_property", "pause", True)
+                    self.local_play_start_position = 0.0
+                    self.local_play_started_at = 0.0
+                    self.local_player_path = filepath
+                return
+            suffix = f"{os.getpid()}_{id(self)}"
+            self.local_player_ipc = rf"\\.\pipe\ai_dj_autocue_{suffix}" if os.name == "nt" else os.path.join(tempfile.gettempdir(), f"ai_dj_autocue_{suffix}.sock")
             si = subprocess.STARTUPINFO() if os.name == "nt" else None
             if si:
                 si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            command = [
-                FFPLAY_BIN, "-nodisp", "-autoexit", "-loglevel", "error",
-                "-ss", f"{float(position):.3f}", "-i", filepath,
-            ]
-            player_env = os.environ.copy()
-            if os.name == "nt":
-                player_env["SDL_AUDIODRIVER"] = "directsound"
             self.local_player = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
+                [
+                    MPV_BIN, "--no-video", "--no-terminal", "--idle=yes",
+                    f"--input-ipc-server={self.local_player_ipc}",
+                    f"--volume={int(round(self.local_player_volume * 100.0))}",
+                    "--pause", filepath,
+                ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 startupinfo=si,
-                env=player_env,
             )
-            self.local_player_processes.append(self.local_player)
+            self._connect_mpv_ipc()
             self.local_player_path = filepath
-            self.local_play_start_position = float(position)
-            self.local_play_started_at = time.monotonic()
-            self.local_player_playing = True
+            self.local_play_start_position = 0.0
+            self.local_play_started_at = 0.0
+
+    def _restart_local_playback(self, position):
+        track = self.vdj_states[0].get("track") if self.vdj_states else None
+        if track is None:
+            return
+        self._ensure_local_mpv_player(str(track.get("filepath", "")))
+        self._mpv_command("seek", float(position), "absolute+exact")
+        self._mpv_command("set_property", "pause", False)
+        self.local_play_start_position = float(position)
+        self.local_play_started_at = time.monotonic()
+        self.local_player_playing = True
 
     def _stop_local_playback(self, preserve_position=True):
-        with self.local_player_lock:
-            if self.local_player_playing and self.vdj_states and preserve_position:
-                self.vdj_states[0]["position"] = self._local_player_position()
-            processes = list(self.local_player_processes)
-            if self.local_player is not None and self.local_player not in processes:
-                processes.append(self.local_player)
-            self.local_player = None
-            self.local_player_playing = False
-            for process in processes:
-                if process is not None and process.poll() is None:
-                    try:
-                        process.terminate()
-                        process.wait(timeout=1.0)
-                    except Exception:
-                        pass
-            self.local_player_processes = []
+        if self.local_player_playing and self.vdj_states and preserve_position:
+            self.vdj_states[0]["position"] = self._local_player_position()
+        if self.local_player_io is not None:
+            self._mpv_command("set_property", "pause", True)
+        self.local_player_playing = False
 
     def _local_player_position(self):
-        if not self.local_player_playing:
-            return float(self.vdj_states[0].get("position", 0.0)) if self.vdj_states else 0.0
-        return self.local_play_start_position + max(0.0, time.monotonic() - self.local_play_started_at)
+        if self.local_player_playing:
+            return self.local_play_start_position + max(0.0, time.monotonic() - self.local_play_started_at)
+        return float(self.vdj_states[0].get("position", 0.0)) if self.vdj_states else self.local_play_start_position
 
     def _flush_player_cues_to_database(self):
         if not self.player_mode or not self.vdj_states:
@@ -1916,9 +1998,9 @@ class SectionBarOverlay(tk.Toplevel):
     def _load_local_player_track(self):
         if not self.player_mode:
             return
-        if FFPLAY_BIN == "ffplay" and shutil.which("ffplay") is None:
+        if MPV_BIN == "mpv" and shutil.which("mpv") is None:
             self.vdj_states = []
-            self.draw_status("FFplay is required for standalone cue playback")
+            self.draw_status("mpv is required for standalone cue playback")
             return
         if not self.tracks or not (0 <= self.current_index < len(self.tracks)):
             self._close_local_player()
@@ -1959,23 +2041,11 @@ class SectionBarOverlay(tk.Toplevel):
             return
         state = self.vdj_states[0]
         duration = float(state.get("duration", 0.0) or 0.0)
-        if self.local_player_playing:
-            position = self._local_player_position()
-            if self.local_player is not None and self.local_player.poll() is not None:
-                process = self.local_player
-                error_output = b""
-                try:
-                    error_output = process.stderr.read() if process.stderr is not None else b""
-                except Exception:
-                    pass
-                self.local_player = None
-                self.local_player_playing = False
-                if duration > 0:
-                    position = min(duration, position)
-                message = error_output.decode("utf-8", errors="replace").strip()
-                self.draw_status(f"Player stopped: {message}" if message else "Player stopped")
-                self.after(0, self.draw)
-            state["position"] = position
+        if self.local_player_playing and self.local_player is not None and self.local_player.poll() is not None:
+            self.local_player_playing = False
+            self.draw_status("MPV playback stopped unexpectedly")
+            self.after(0, self.draw)
+        state["position"] = min(duration, self._local_player_position()) if duration > 0 else self._local_player_position()
         state["velocity"] = 1.0 if self.local_player_playing else 0.0
         state["playing"] = self.local_player_playing
         state["sampled_at"] = time.monotonic()
@@ -1999,15 +2069,15 @@ class SectionBarOverlay(tk.Toplevel):
             return
         duration = float(self.vdj_states[0].get("duration", 0.0) or 0.0)
         target = max(0.0, min(duration, float(position))) if duration > 0 else max(0.0, float(position))
-        was_playing = self.local_player_playing
         self.vdj_states[0]["position"] = target
         self.vdj_states[0]["sampled_at"] = time.monotonic()
-        if was_playing:
-            try:
-                self._restart_local_playback(target)
-            except Exception as exc:
-                self.draw_status(f"Player seek failed: {exc}")
-                return
+        if self.local_player_io is not None and self.local_player is not None and self.local_player.poll() is None:
+            seek_mode = "absolute+exact" if announce else "absolute"
+            self._mpv_command("seek", float(target), seek_mode)
+            self.local_play_start_position = target
+            self.local_play_started_at = time.monotonic()
+        elif self.local_player_playing:
+            self._restart_local_playback(target)
         if announce:
             self.draw_status(f"Player moved to {self._time_text(target)}")
 
@@ -2391,6 +2461,14 @@ class SectionBarOverlay(tk.Toplevel):
             top, bottom = geometry["top"], geometry["bottom"]
             lines = self.canvas.find_withtag(f"playhead-line-{deck}")
             arrows = self.canvas.find_withtag(f"playhead-arrow-{deck}")
+            time_backgrounds = self.canvas.find_withtag(f"playhead-time-bg-{deck}")
+            time_texts = self.canvas.find_withtag(f"playhead-time-text-{deck}")
+            badge_x = max(geometry["bar_x0"] + 25.0, min(geometry["bar_x0"] + geometry["bar_width"] - 25.0, x))
+            for item_id in time_backgrounds:
+                self.canvas.coords(item_id, badge_x - 25, top - 28, badge_x + 25, top - 15)
+            for item_id in time_texts:
+                self.canvas.coords(item_id, badge_x, top - 21)
+                self.canvas.itemconfig(item_id, text=self._time_text(position))
             for item_id in lines:
                 self.canvas.coords(item_id, x, top - 9, x, bottom + 1)
             for item_id in arrows:
@@ -2527,6 +2605,7 @@ class SectionBarOverlay(tk.Toplevel):
         self.deck_split_ratio = max(0.2, min(0.8, float(cfg.get("vdj_split_ratio", 0.5))))
         self.pin_var.set(bool(cfg.get("vdj_topmost", True)))
         self.attributes("-topmost", self.pin_var.get())
+        self.local_player_volume = max(0.0, min(1.0, float(cfg.get("vdj_player_volume", 0.85))))
         self.vdj_sync_var.set(bool(cfg.get("vdj_sync_overlay", False)))
         self.deck_count_var.set(str(max(1, min(4, int(cfg.get("vdj_deck_count", 2))))))
         self.vdj_layout_var.set(cfg.get("vdj_layout", "Stacked"))
@@ -2783,6 +2862,17 @@ class SectionBarOverlay(tk.Toplevel):
                     return int(match.group(1))
         return None
 
+    def _cue_label_at_pointer(self, event):
+        items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        for item_id in items:
+            for tag in self.canvas.gettags(item_id):
+                match = re.match(r"^cue-label-(-?\d+)-(-?\d+)$", tag)
+                if match:
+                    deck, index = int(match.group(1)), int(match.group(2))
+                    if deck > 0 and index >= 0:
+                        return deck, index
+        return None
+
     def _cue_at_pointer(self, event):
         items = self.canvas.find_overlapping(event.x - 7, event.y - 7, event.x + 7, event.y + 7)
         for item_id in items:
@@ -2861,6 +2951,46 @@ class SectionBarOverlay(tk.Toplevel):
         except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
             self.after(0, lambda message=str(exc): self.draw_status(f"Deck {deck} seek failed: {message}"))
 
+    def _jump_to_track_cue(self, deck, cue_slot, position):
+        state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+        if state is None:
+            return
+        state["position"] = float(position)
+        state["velocity"] = 1.0 if state.get("playing") else 0.0
+        state["sampled_at"] = time.monotonic()
+        self.draw()
+        if self.player_mode:
+            threading.Thread(target=self._seek_local_player, args=(position, True), daemon=True).start()
+            return
+        port = int(self.vdj_port_var.get())
+        token = self.vdj_token_var.get().strip()
+
+        def jump():
+            try:
+                response = self._vdj_execute(port, token, f"deck {deck} hot_cue {cue_slot}").strip().lower()
+                if response == "false":
+                    self._vdj_execute(port, token, f"deck {deck} goto {max(0.0, min(100.0, (position / max(0.001, float(state.get('duration', 0.0)))) * 100.0)):.6f}%")
+            except (OSError, RuntimeError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError) as exc:
+                self.after(0, lambda message=str(exc): self.draw_status(f"Cue jump failed: {message}"))
+
+        threading.Thread(target=jump, daemon=True).start()
+
+    def _seek_vdj_deck_to_position(self, deck, position):
+        state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+        if state is None:
+            return
+        source_duration = float(state.get("duration", 0.0) or 0.0)
+        position = max(0.0, min(source_duration, float(position))) if source_duration > 0 else max(0.0, float(position))
+        state["position"] = position
+        state["velocity"] = 0.0
+        state["sampled_at"] = time.monotonic()
+        threading.Thread(
+            target=self._execute_vdj_seek,
+            args=(deck, position, True),
+            daemon=True,
+        ).start()
+        self.draw()
+
     def _seek_vdj_deck_at_pointer(self, deck, event):
         state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
         geometry = self.click_seek_geometry or self.playhead_geometry.get(deck)
@@ -2875,11 +3005,7 @@ class SectionBarOverlay(tk.Toplevel):
         if source_duration <= 0:
             return
         position = max(0.0, min(source_duration, position))
-        state["position"] = position
-        state["velocity"] = 0.0
-        state["sampled_at"] = time.monotonic()
-        self.draw()
-        self.transport_pool.submit(self._execute_vdj_seek, deck, position, True)
+        self._seek_vdj_deck_to_position(deck, position)
 
     def _near_lane_split(self, event):
         return (
@@ -2959,6 +3085,16 @@ class SectionBarOverlay(tk.Toplevel):
         self.drag_start_x = event.x
         self.drag_start_y = event.y
         self.drag_moved = False
+        label_hit = self._cue_label_at_pointer(event)
+        if label_hit is not None:
+            deck, cue_index = label_hit
+            state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+            track = state.get("track") if state else None
+            cues = sorted(track.get("cues", []), key=lambda cue: float(cue[0])) if track else []
+            slot_cues = self._resolved_track_cues_with_slots(track) if track else []
+            if 0 <= cue_index < len(cues) and cue_index < len(slot_cues):
+                self._jump_to_track_cue(deck, int(slot_cues[cue_index][0]), float(cues[cue_index][0]))
+            return
         control_deck = self._deck_control_at_pointer(event)
         if control_deck is not None:
             self.pending_deck_control = None
@@ -3103,6 +3239,16 @@ class SectionBarOverlay(tk.Toplevel):
             self.canvas.config(cursor="hand2")
             self.draw_status("Click to play or pause this deck")
             return
+        label_hit = self._cue_label_at_pointer(event)
+        if label_hit is not None:
+            deck, cue_index = label_hit
+            state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+            track = state.get("track") if state else None
+            cues = sorted(track.get("cues", []), key=lambda cue: float(cue[0])) if track else []
+            if 0 <= cue_index < len(cues):
+                self.canvas.config(cursor="hand2")
+                self.draw_status(f"Click to jump to {cues[cue_index][1]} at {self._time_text(cues[cue_index][0])}")
+                return
         if self._cue_at_pointer(event) is not None:
             self.canvas.config(cursor="sb_h_double_arrow")
             self.draw_status("Click to rename; drag to move; right-click to delete")
@@ -3252,7 +3398,8 @@ class SectionBarOverlay(tk.Toplevel):
             if available >= 24 and label and bar_x0 <= label_x <= bar_x1:
                 shown = label if available >= len(label) * 7 else label[:max(2, int(available / 7) - 1)] + "..."
                 label_size = max(10, min(16, round((12 if very_compact else (13 if compact else 14)) * visual_scale)))
-                self.canvas.create_text(label_x, bottom + (8 if compact else 11), anchor="center", text=shown, fill=color, font=("Segoe UI", label_size, "bold"))
+                label_tag = f"cue-label-{deck_id}-{index}" if deck_id is not None and index >= 0 else "preview-cue-label"
+                self.canvas.create_text(label_x, bottom + (8 if compact else 11), anchor="center", text=shown, fill=color, font=("Segoe UI", label_size, "bold"), tags=(label_tag,))
 
         if not cues:
             draw_region(0.0, duration, "", "#52525B", -1, False)
@@ -3310,6 +3457,11 @@ class SectionBarOverlay(tk.Toplevel):
             play_x = bar_x0 + ((float(live_position) - view_start) / view_duration) * bar_width
             line_tag = f"playhead-line-{deck_id}" if deck_id is not None else "preview-playhead-line"
             arrow_tag = f"playhead-arrow-{deck_id}" if deck_id is not None else "preview-playhead-arrow"
+            time_bg_tag = f"playhead-time-bg-{deck_id}" if deck_id is not None else "preview-playhead-time-bg"
+            time_text_tag = f"playhead-time-text-{deck_id}" if deck_id is not None else "preview-playhead-time-text"
+            badge_x = max(bar_x0 + 25.0, min(bar_x1 - 25.0, play_x))
+            self.canvas.create_rectangle(badge_x - 25, top - 28, badge_x + 25, top - 15, fill="#111318", outline="#52525B", width=1, tags=(time_bg_tag,))
+            self.canvas.create_text(badge_x, top - 21, text=self._time_text(live_position), fill="#FAFAFA", font=("Segoe UI", 7, "bold"), tags=(time_text_tag,))
             self.canvas.create_line(play_x, top - 9, play_x, bottom + 1, fill="#FFFFFF", width=2, tags=(line_tag,))
             self.canvas.create_polygon(play_x - 4, top - 10, play_x + 4, top - 10, play_x, top - 5, fill="#FFFFFF", outline="", tags=(arrow_tag,))
             if deck_id is not None:
@@ -3614,6 +3766,14 @@ class AutoCueApp:
             variable=self.overlay_player_mode_var, command=self.toggle_player_mode,
         ).pack(side="left", padx=(0, 8))
         ttk.Button(player_controls, text="Open Cue Player", command=self.open_cue_player).pack(side="left")
+        ttk.Label(player_controls, text="Volume:").pack(side="left", padx=(10, 4))
+        self.player_volume_var = tk.DoubleVar(value=max(0.0, min(1.0, float(self.cfg.get("vdj_player_volume", 0.85)))))
+        self.player_volume_label = ttk.Label(player_controls, text=f"{int(round(self.player_volume_var.get() * 100))}%", width=4)
+        ttk.Scale(
+            player_controls, from_=0.0, to=1.0, variable=self.player_volume_var,
+            orient="horizontal", length=90, command=self.save_player_volume,
+        ).pack(side="left", padx=(0, 3))
+        self.player_volume_label.pack(side="left")
 
         self.training_mode_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -3924,6 +4084,18 @@ class AutoCueApp:
             self.cfg["show_overlay"] = False
             save_config(self.cfg)
 
+    def save_player_volume(self, _value=None):
+        volume = max(0.0, min(1.0, float(self.player_volume_var.get())))
+        self.player_volume_var.set(volume)
+        self.player_volume_label.config(text=f"{int(round(volume * 100))}%")
+        self.cfg["vdj_player_volume"] = round(volume, 3)
+        save_config(self.cfg)
+        for _deck, overlay in self._active_section_overlays():
+            if overlay.player_mode:
+                overlay.local_player_volume = volume
+                if overlay.local_player_io is not None:
+                    overlay._mpv_command("set_property", "volume", int(round(volume * 100.0)))
+
     def toggle_player_mode(self):
         self.cfg["vdj_player_mode"] = bool(self.overlay_player_mode_var.get())
         save_config(self.cfg)
@@ -3975,8 +4147,8 @@ class AutoCueApp:
         self.open_cue_player(filepath)
 
     def open_cue_player(self, filepath=None):
-        if FFPLAY_BIN == "ffplay" and shutil.which("ffplay") is None:
-            messagebox.showerror("Cue Player Unavailable", "Install FFmpeg with FFplay to use standalone audio playback.", parent=self.root)
+        if MPV_BIN == "mpv" and shutil.which("mpv") is None:
+            messagebox.showerror("Cue Player Unavailable", "Install mpv to use standalone audio playback.", parent=self.root)
             return
         selected_path = filepath or self.path_var.get().strip()
         player_track = None
@@ -4637,4 +4809,3 @@ if __name__ == "__main__":
     r = TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
     AutoCueApp(r)
     r.mainloop()
-
