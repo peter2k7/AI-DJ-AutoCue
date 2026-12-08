@@ -1,6 +1,7 @@
 # AI DJ Auto-Cue (VirtualDJ & Serato) v1.9.0
 
-<img width="1002" height="872" alt="image" src="https://github.com/user-attachments/assets/f3ba60ac-9415-4ea0-b896-8c365f7047c8" />
+<img width="1002" height="872" alt="image" src="https://github.com/user-attachments/assets/20fe0738-45a1-4d81-9681-037b02c42015" />
+
 
 
 
