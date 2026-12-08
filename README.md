@@ -1,4 +1,4 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v1.7.0
+# AI DJ Auto-Cue (VirtualDJ & Serato) v1.9.0
 
 <img width="1002" height="872" alt="image" src="https://github.com/user-attachments/assets/f3ba60ac-9415-4ea0-b896-8c365f7047c8" />
 
@@ -25,7 +25,7 @@ Automatically analyzes your music using AI music structure detection and places 
 - or customize colors and labels see Rekordbox support snapshot below
 
 ## Download Standalone Apps (No Python Required)
-  **[Download Latest Release (`v1.8.2`)](https://github.com)**
+  **[Download Latest Release (`v1.9.0`)](https://github.com)**
   - **Windows:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 
@@ -34,7 +34,8 @@ Automatically analyzes your music using AI music structure detection and places 
 
 - **`TurboCueNet` & `turbo-spectral`:** Custom PyTorch neural architecture and spectral novelty engine built with [PyTorch](https://pytorch.org) and [torchaudio](https://pytorch.org).
 - **Deep-Learning Structure & Stem Models:** Powered by [All-In-One Music Structure Analysis](https://github.com) (`allin1-infer`, Taejun Kim & Juhan Nam) and Meta's [Demucs](https://github.com) (`htdemucs`).
-- **Audio & Tag Processing:** [FFmpeg](https://ffmpeg.org) and [Mutagen](https://readthedocs.io).
+- **Audio, Playback & Tag Processing:** [FFmpeg / FFplay](https://ffmpeg.org) and [Mutagen](https://readthedocs.io). FFplay powers the standalone cue player without requiring mpv or another external player.
+- **Drag & Drop:** [tkinterdnd2](https://pypi.org/project/tkinterdnd2/) supplies native file-drop support for the main window and cue overlay.
 - Please review their licensing terms
 
 
@@ -54,15 +55,17 @@ Automatically analyzes your music using AI music structure detection and places 
 
 ## Features
 - **VirtualDJ Support:** Writes up to 12 cue points and labels directly into `database.xml` (automatically creates a `.bak` backup first), preserves repeated Verse/Chorus sections, and snaps cues to your 4-beat bar grid. Serato and rekordbox exports remain capped at their 8-point format workflow.
-- **Section-Bar Companion Overlay:** Open compact, canvas-only section timelines with real waveform detail and smoothly moving playheads. Left-click a cue marker to rename it, drag it to move it, right-click a marker to delete it, or right-click empty waveform space to add a cue. New names adopt the configured section color, and all edits synchronize to VirtualDJ through live cue actions.
+- **Section-Bar Companion Overlay:** Open compact, canvas-only section timelines with real waveform detail and smoothly moving playheads. Left-click a cue marker to rename it, drag it to move it, right-click a marker to delete it, or right-click empty waveform space to add a cue. New custom labels receive distinct reusable colors, edits synchronize to VirtualDJ, and zoom/visual scale/opacity can be linked across decks.
+- **Standalone Cue Player:** Enable player mode to open one audio overlay without VirtualDJ. FFplay provides play/pause and click-drag scrubbing; files can be dropped directly onto the main window or overlay. Cue edits flush to VirtualDJ database.xml and to checked Serato/rekordbox targets when another track loads or the player closes.
+- **Auto Turbo on Track Load:** Network Control can analyze uncued tracks automatically. Existing saved cues are preserved and empty pads are filled unless **Overwrite existing cues / stems** is enabled.
 - **Serato DJ Pro Support:** Embeds `Serato Markers2` tags with full cue names and RGB colors directly into `.mp3`, `.flac`, and `.aiff` files.
 - **rekordbox XML Export:** Generates an `ai_autocue_rekordbox.xml` (`DJ_PLAYLISTS`) file ready to import into rekordbox 5, 6, or 7 with hotcues, RGB colors, and BPM grids.
 - **Customizable Cue Labels & Colors:** Click **Customize Cues** inside the app to rename any cue type or pick custom hex colors via a visual color picker.
 - **Confidence Profiles:** Choose `fast`, `balanced`, or `strict`; Turbo additionally compares mel-spectrum repetition and vocal-like energy so Groove is assigned to genuinely low-vocal instrumental repetition rather than all repeated Chorus/Verse regions.
 - **Cue Color Modes:** Choose consistent **section colors** (all Labeled cues share one color) or distinct **pad-slot colors**, with a live preview in the app.
-- **Smart Mix Protection & Timers:** Automatically skips files longer than 15 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
+- **Smart Mix Protection & Timers:** Turbo is the default analysis profile and automatically skips files longer than 10 minutes (such as long DJ mixes/podcasts), scans nested subfolders recursively, and displays per-song and total batch elapsed times.
 - **Cross-Platform Desktop GUI:** Dark-mode interface with folder/file picker, progress bar, optional Hugging Face token saver, and clean stop button.
- 
+
 ### Performance & Scan Controls
 
 AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple Silicon MPS, or CPU thread count) at startup and fills in recommended defaults—while letting you adjust them anytime:
@@ -82,13 +85,19 @@ AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple 
   - **VirtualDJ 5-Stem (`.vdjstems`):** Generates native 5-stream Matroska AAC sidecars (`vocal`, `hihat`, `bass`, `instruments`, `kick`) using the original track's sample rate, clearing stream-default flags, and stamping the exact Windows VirtualDJ `2026.9746.stems2` signature observed on native prepared stems. Existing invalid sidecars are regenerated automatically; close and reopen VirtualDJ so it refreshes prepared-stem cache indicators.
   - **Universal 4-Stem 320kbps MP3s:** Exports `Stems/<TrackName>/vocals.mp3`, `drums.mp3`, `bass.mp3`, and `melody.mp3` for mashups, acapellas, and instrumentals in Serato DJ Pro, rekordbox, or any DAW.
 - **Customizable Cue Labels & Colors:**
-  - Rename any of the 9 cue types (`Trim`, `Intro`, `Verse`, `Buildup`, `Drop`, `Break`, `Chorus`, `Post`, `Outro`) and pick custom hex colors with a live 8-pad preview bar.
+  - Rename any of the 11 cue types (`Trim`, `Intro`, `Verse`, `Groove`, `Buildup`, `Drop`, `Break`, `Breakdown`, `Chorus`, `Post`, `Outro`) and pick custom hex colors with a live 8-pad preview bar.
 - **Live Overlays linked to Virtual DJ**
-  - You can view your cue points by region and adjust by sliding the markers left/right accordingly to fine tune your edits and rename or delete on the fly.
-  - Two waveform types - Centered/Flat Bottom
-  - Zoom feature and resizable windows
-  - Must have 'Network Control' installed for this feature to work, also AI-DJ-AutoCue must be running alongside Virtual DJ
- 
+  - View, rename, add, delete, drag, and scrub section cue points in real time.
+  - Play/pause controls, edge-to-edge smooth scrolling, pronounced waveform bars, and stable cue labels.
+  - Two waveform types: Centered and Flat Bottom.
+  - Link zoom, visual scale, and opacity across all configured decks.
+  - Enable **Auto Turbo on uncued load** to preserve existing cues and fill empty pads, or enable overwrite mode for a full replacement.
+- **Standalone Cue Player Mode**
+  - No VirtualDJ connection required; opens one overlay for local cue editing.
+  - Drag audio files onto either the main window or overlay, then play, pause, seek, and scrub through FFplay.
+  - Cue changes persist to VirtualDJ `database.xml`, Serato tags, and rekordbox XML according to the checked export targets.
+  - Zoom feature and resizable windows.
+
     <img width="1915" height="992" alt="t456MzBvmJ" src="https://github.com/user-attachments/assets/0495ab77-4fbf-4b40-b0ed-aec38f1e4686" />
 
     <img width="1002" height="872" alt="Vqh3cBQIK4" src="https://github.com/user-attachments/assets/5a06723d-bbc5-46da-806f-f53f5e6c502a" />
@@ -98,12 +107,10 @@ AI DJ Auto-Cue automatically detects your hardware (NVIDIA CUDA GPU VRAM, Apple 
   - Play/Pause buttons in Overlay
 
     <img width="1715" height="401" alt="image" src="https://github.com/user-attachments/assets/94749608-d07e-49ea-a00b-40e337ee819b" />
- 
-  - Scrub feature - Place cursor in middle of beat grid and left click to move left to right 
+
+  - Scrub feature: click and drag horizontally through the waveform.
     <img width="1916" height="732" alt="image" src="https://github.com/user-attachments/assets/f0df709b-971e-4ae5-b1b1-aeb288c9541c" />
 
-
-  
 - ### Analysis Engines & Confidence Profiles
 
 Choose between deep-learning neural structure analysis or ultra-fast GPU spectral novelty detection directly from the **Confidence** dropdown:
@@ -118,13 +125,15 @@ Choose between deep-learning neural structure analysis or ultra-fast GPU spectra
 
 ## Training / Fine-Tuning `TurboCueNet` (`train_turbo_model.py`)
 
-Want `turbo` mode (`~0.5s/track`) to learn only from tracks you verified? Close VirtualDJ, correct the section cues, enable **Training mode**, then use **Training Folder** / **Training Files** to select only the corrected material and click **Train Turbo from VDJ cues**. Training Mode bypasses all scan/export processing and reads those scoped tracks' existing `<Poi Type="cue">` entries from the VirtualDJ database. The separate **Fine-tune Turbo from corrected VDJ cues** button intentionally uses all eligible cues in the resolved VirtualDJ database. The trainer resumes the existing checkpoint using the same 70-input-feature, 160-unit, four-residual-block architecture as live inference.
+The trainer resumes the existing 70-input-feature, 160-unit, four-residual-block architecture and adds backward-compatible genre conditioning. Old checkpoints continue to work with a zero-initialized genre embedding. Training mode includes an **Auto-detect** option plus DJ-oriented genre families: Electronic/Dance, Hip-Hop/Rap, Pop, R&B/Soul/Funk, Rock/Metal, Latin, Reggae/Dancehall/Afro, Country/Folk, Gospel/Worship, Jazz/Blues, and Classical/Cinematic. Raw genre tags and common subgenre aliases are normalized into those families; unknown tags use the shared Other model.
 
 The equivalent source-code command is:
 
 ```bash
-python train_turbo_model.py --db "D:\VirtualDJ\database.xml" --epochs 35 --min-cues 6
+python train_turbo_model.py --db "D:\VirtualDJ\database.xml" --epochs 35 --min-cues 6 --genre "Auto-detect"
 ```
+
+Choose a named `--genre` value to fine-tune only that family. At inference time, Auto-Cue reads VirtualDJ or embedded genre metadata and applies the matching conditioning automatically.
 
 Retraining needs at least 10 valid tracks with corrected cues. Restart AI Auto-Cue after training so the new checkpoint is loaded.
 
@@ -167,10 +176,11 @@ Retraining needs at least 10 valid tracks with corrected cues. Restart AI Auto-C
 2. Click **Folder** (scans all nested subfolders automatically) or **File** to select your music.
 3. *(Optional)* Click **Customize Cues** to edit cue names/colors, or paste a free [Hugging Face Read Token](https://huggingface.co) and click **Save Token**.
 4. Select your target DJ software (**VirtualDJ**, **Serato DJ Pro**, and/or **rekordbox**), or enable only **Show live section-bar companion overlay** for analysis without writing cue files. Toggling that checkbox opens/closes the overlay; then click **Start AI Cue Scan**. The overlay track selector lets you switch among tracks scanned in the current session.
-5. **Live VirtualDJ overlay:** Enable Network Control and **Sync VirtualDJ decks** in Overlay Settings. Polling runs at **30–60 Hz** and rendering at **30–60 FPS**. Drag cue markers to move them; right-click a marker to rename it or right-click empty waveform space to add a cue. While dragging, the timestamp appears above the marker without replacing the filename in the window title.
-6. **Importing into DJ Software:**
+5. **Live VirtualDJ overlay:** Enable Network Control and **Sync VirtualDJ decks** in Overlay Settings. Polling runs at **30–60 Hz** and rendering at **30–60 FPS**. Drag cue markers to move them; right-click a marker to rename/delete it or right-click empty waveform space to add a cue. Use the linked-deck toggle to keep zoom, visual scale, and opacity matched across available decks.
+6. **Standalone player:** Enable **Standalone player mode** or click **Open Cue Player**, then choose a file or drop an audio file onto the main window/overlay. Use PLAY/PAUSE and drag the waveform to scrub. Cue edits are saved to the checked VirtualDJ, Serato, and rekordbox targets when switching tracks or closing.
+7. **Importing into DJ Software:**
    - **VirtualDJ:** Reopen VirtualDJ to see your color-coded hotcues on the waveform.  *NOTE: Set getCueFromTags in Options of VDJ to 'Always'
    - **Serato DJ Pro:** Click **Rescan ID3 Tags** in the Files panel (or load tracks onto a deck).
    - **rekordbox:** Go to **File > Import > Import Collection in XML format** and select `ai_autocue_rekordbox.xml` inside your scanned folder.
- 
-Would love feedback from anyone who tests it on their library—especially on how the Buildup / Drop detection feels across different genres!
+
+Would love feedback

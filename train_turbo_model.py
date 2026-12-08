@@ -15,6 +15,37 @@ import torchaudio
 CUE_CLASSES = ["trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro"]
 LABEL_TO_IDX = {name: i for i, name in enumerate(CUE_CLASSES)}
 NUM_CLASSES = len(CUE_CLASSES)
+GENRE_FAMILIES = [
+    "Other", "Electronic / Dance", "Hip-Hop / Rap", "Pop",
+    "R&B / Soul / Funk", "Rock / Metal", "Latin",
+    "Reggae / Dancehall / Afro", "Country / Folk", "Gospel / Worship",
+    "Jazz / Blues", "Classical / Cinematic",
+]
+GENRE_ALIASES = {
+    "house": 1, "techno": 1, "trance": 1, "edm": 1, "dance": 1, "electro": 1,
+    "drum and bass": 1, "dnb": 1, "dubstep": 1, "breakbeat": 1, "hardstyle": 1,
+    "hip-hop": 2, "hip hop": 2, "rap": 2, "trap": 2, "grime": 2,
+    "pop": 3, "dance-pop": 3, "k-pop": 3, "eurodance": 3,
+    "r&b": 4, "rnb": 4, "soul": 4, "funk": 4, "disco": 4, "motown": 4,
+    "rock": 5, "metal": 5, "alternative": 5, "punk": 5, "indie": 5,
+    "latin": 6, "reggaeton": 6, "salsa": 6, "bachata": 6, "merengue": 6,
+    "cumbia": 6, "soca": 6,
+    "reggae": 7, "dancehall": 7, "afro": 7, "afrobeats": 7, "amapiano": 7,
+    "country": 8, "folk": 8, "americana": 8,
+    "gospel": 9, "worship": 9, "christian": 9, "praise": 9,
+    "jazz": 10, "blues": 10, "swing": 10,
+    "classical": 11, "cinematic": 11, "orchestral": 11, "soundtrack": 11,
+}
+
+def normalize_genre(genre):
+    text = str(genre or "").strip().casefold()
+    for index, family in enumerate(GENRE_FAMILIES):
+        if text == family.casefold():
+            return index
+    for alias in sorted(GENRE_ALIASES, key=len, reverse=True):
+        if alias in text:
+            return GENRE_ALIASES[alias]
+    return 0
 
 def find_ffmpeg():
     if os.name == "nt":
@@ -87,7 +118,7 @@ class ResBlock1D(nn.Module):
         return F.gelu(x + h)
 
 class TurboCueNet(nn.Module):
-    def __init__(self, in_features=70, hidden_dim=160, num_classes=NUM_CLASSES):
+    def __init__(self, in_features=70, hidden_dim=160, num_classes=NUM_CLASSES, num_genres=len(GENRE_FAMILIES)):
         super().__init__()
         self.stem = nn.Sequential(
             nn.Conv1d(in_features, hidden_dim, kernel_size=7, padding=3),
@@ -108,17 +139,20 @@ class TurboCueNet(nn.Module):
             bidirectional=True,
             dropout=0.15,
         )
+        self.genre_embedding = nn.Embedding(num_genres, hidden_dim)
+        nn.init.zeros_(self.genre_embedding.weight)
         self.sec_head = nn.Linear(hidden_dim, num_classes)
         self.bnd_head = nn.Linear(hidden_dim, 1)
 
-    def forward(self, x):
-        # x: [B, 66, T]
-        h = self.blocks(self.stem(x))       # [B, H, T]
+    def forward(self, x, genre_id=None):
+        h = self.blocks(self.stem(x))
+        if genre_id is not None:
+            h = h + self.genre_embedding(genre_id).view(-1, h.shape[1], 1)
         h_seq, _ = self.gru(h.transpose(1, 2))  # [B, T, H]
         sec_logits = self.sec_head(h_seq).transpose(1, 2)  # [B, C, T]
         bnd_logits = self.bnd_head(h_seq).squeeze(-1)      # [B, T]
         return sec_logits, bnd_logits
-def parse_vdj_training_tracks(db_path, min_cues=4, scope=None):
+def parse_vdj_training_tracks(db_path, min_cues=4, scope=None, genre_filter="Auto-detect"):
     if not os.path.exists(db_path):
         raise FileNotFoundError(f"VirtualDJ database not found: {db_path}")
     with open(db_path, "r", encoding="utf-8-sig") as f:
@@ -157,6 +191,11 @@ def parse_vdj_training_tracks(db_path, min_cues=4, scope=None):
         fp = (drv + rp) if (os.name == "nt" and rp.startswith("\\")) else rp
         if not os.path.exists(fp) or not in_scope(fp):
             continue
+        tags = song.find("Tags")
+        raw_genre = tags.get("Genre", "") if tags is not None else ""
+        genre_id = normalize_genre(raw_genre)
+        if genre_filter and genre_filter != "Auto-detect" and GENRE_FAMILIES[genre_id] != genre_filter:
+            continue
         infos = song.find("Infos")
         dur = float(infos.get("SongLength", 0)) if infos is not None else 0.0
         if dur < 30.0 or dur > 900.0:
@@ -178,7 +217,7 @@ def parse_vdj_training_tracks(db_path, min_cues=4, scope=None):
 
         cues.sort(key=lambda x: x[0])
         if len(cues) >= min_cues:
-            samples.append((fp, dur, cues))
+            samples.append((fp, dur, cues, genre_id))
     return samples
 
 def build_targets(num_frames, fps, cues):
@@ -203,7 +242,7 @@ def build_targets(num_frames, fps, cues):
 def train(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Training TurboCueNet on: {device.upper()}")
-    samples = parse_vdj_training_tracks(args.db, min_cues=args.min_cues, scope=args.scope)
+    samples = parse_vdj_training_tracks(args.db, min_cues=args.min_cues, scope=args.scope, genre_filter=args.genre)
     print(f"Found {len(samples)} labeled tracks in {args.db}")
     if len(samples) < 10:
         print("Need at least 10 cued tracks in VirtualDJ database.xml to train. Scan a folder with 'strict' or 'balanced' first!")
@@ -214,7 +253,7 @@ def train(args):
 
     dataset = []
     t0 = time.perf_counter()
-    for i, (fp, dur, cues) in enumerate(samples, 1):
+    for i, (fp, dur, cues, genre_id) in enumerate(samples, 1):
         h = hashlib.md5(os.path.abspath(fp).encode("utf-8")).hexdigest()
         cpath = os.path.join(cache_dir, f"{h}.pt")
         cached = None
@@ -230,7 +269,7 @@ def train(args):
                 print(f"  [Skip] {os.path.basename(fp)}: {e}")
                 continue
         sec_y, bnd_y = build_targets(feats.shape[1], fps, cues)
-        dataset.append((feats, sec_y, bnd_y))
+        dataset.append((feats, sec_y, bnd_y, genre_id))
         if i % 25 == 0 or i == len(samples):
             print(f"  Cached/loaded {i}/{len(samples)} tracks ({time.perf_counter() - t0:.1f}s)")
 
@@ -240,7 +279,7 @@ def train(args):
         try:
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
             if int(checkpoint.get("in_features", 70)) == 70 and int(checkpoint.get("hidden_dim", 160)) == 160:
-                model.load_state_dict(checkpoint["state_dict"])
+                model.load_state_dict(checkpoint["state_dict"], strict=False)
                 print(f"Loaded existing TurboCueNet for fine-tuning: {checkpoint_path}")
         except Exception as exc:
             print(f"[Warning] Could not resume existing checkpoint: {exc}")
@@ -254,13 +293,14 @@ def train(args):
         perm = np.random.permutation(len(dataset))
         tot_loss, correct, total_frames = 0.0, 0, 0
         for idx in perm:
-            feats, sec_y, bnd_y = dataset[idx]
+            feats, sec_y, bnd_y, genre_id = dataset[idx]
             x = feats.unsqueeze(0).to(device)
+            gid = torch.tensor([genre_id], dtype=torch.long, device=device)
             sy = sec_y.unsqueeze(0).to(device)
             by = bnd_y.unsqueeze(0).to(device)
 
             optimizer.zero_grad()
-            sec_logits, bnd_logits = model(x)
+            sec_logits, bnd_logits = model(x, gid)
             loss_sec = F.cross_entropy(sec_logits, sy)
             loss_bnd = bce_loss(bnd_logits, by)
             loss = loss_sec + (1.5 * loss_bnd)
@@ -282,6 +322,7 @@ def train(args):
     torch.save({
         "state_dict": model.state_dict(),
         "classes": CUE_CLASSES,
+        "genre_families": GENRE_FAMILIES,
         "in_features": 70,
         "hidden_dim": 160,
     }, out_path)
@@ -293,4 +334,5 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=35, help="Number of training epochs")
     parser.add_argument("--min-cues", type=int, default=4, help="Minimum cues per song to include in training")
     parser.add_argument("--scope", action="append", default=[], help="Restrict training to this audio file or folder (repeatable)")
+    parser.add_argument("--genre", default="Auto-detect", help="Train only one genre family, or use Auto-detect")
     train(parser.parse_args())

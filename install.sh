@@ -31,7 +31,7 @@ python3 -m venv "$HOME/vdj-ai"
 echo ""
 echo "[3/4] Installing PyTorch, AI Structure Analyzer, and Mutagen..."
 "$HOME/vdj-ai/bin/python" -m pip install --upgrade pip
-"$HOME/vdj-ai/bin/python" -m pip install torch torchaudio all-in-one-infer mutagen
+"$HOME/vdj-ai/bin/python" -m pip install torch torchaudio all-in-one-infer mutagen tkinterdnd2
 
 echo ""
 echo "[4/4] Copying app files to ~/vdj-ai..."

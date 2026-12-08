@@ -33,13 +33,14 @@ jobs:
       - name: Install Python dependencies (with AMD/Intel DirectML GPU support)
         run: |
           pip install pyinstaller torch-directml
-          pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mutagen numpy scipy
+          pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mutagen numpy scipy tkinterdnd2
 
 
       - name: Build Windows executable with PyInstaller
         shell: pwsh
         run: |
           $ffmpegPath = (Get-Command ffmpeg.exe).Source
+          $ffplayPath = Join-Path (Split-Path $ffmpegPath) "ffplay.exe"
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
           pyinstaller --noconfirm --clean --windowed --onedir `
             --name "AI-DJ-AutoCue" `
@@ -52,12 +53,14 @@ jobs:
             --collect-all "julius" `
             --collect-all "hydra" `
             --collect-all "omegaconf" `
+            --collect-all "tkinterdnd2" `
             --collect-submodules "torchaudio" `
             --collect-submodules "mutagen" `
             --hidden-import "scipy.signal" `
             --hidden-import "scipy.ndimage" `
             --hidden-import "tkinter.colorchooser" `
             --add-binary "$ffmpegPath;." `
+            --add-binary "$ffplayPath;." `
             $cuenetArg `
             gui_autocue.py
           Compress-Archive -Path "dist\AI-DJ-AutoCue\*" -DestinationPath "AI-DJ-AutoCue-Windows-x64.zip"
@@ -86,11 +89,12 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller torch torchaudio all-in-one-infer mutagen numpy scipy
+          pip install pyinstaller torch torchaudio all-in-one-infer mutagen numpy scipy tkinterdnd2
 
       - name: Build macOS .app bundle with PyInstaller
         run: |
           FFMPEG_PATH=$(which ffmpeg)
+          FFPLAY_PATH=$(which ffplay)
           CUENET_ARG=""
           if [ -f "turbo_cuenet.pt" ]; then CUENET_ARG="--add-data=turbo_cuenet.pt:."; fi
           pyinstaller --noconfirm --clean --windowed --onedir \
@@ -100,12 +104,14 @@ jobs:
             --collect-all "julius" \
             --collect-all "hydra" \
             --collect-all "omegaconf" \
+            --collect-all "tkinterdnd2" \
             --collect-submodules "torchaudio" \
             --collect-submodules "mutagen" \
             --hidden-import "scipy.signal" \
             --hidden-import "scipy.ndimage" \
             --hidden-import "tkinter.colorchooser" \
             --add-binary "$FFMPEG_PATH:." \
+            --add-binary "$FFPLAY_PATH:." \
             $CUENET_ARG \
             gui_autocue.py
           ditto -c -k --sequesterRsrc --keepParent "dist/AI-DJ-AutoCue.app" "AI-DJ-AutoCue-macOS-arm64.zip"

@@ -35,7 +35,7 @@ pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mut
     C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio torch-directml onnxruntime-directml onnx onnxscript
 )
 
-C:\vdj-ai\Scripts\python.exe -m pip install all-in-one-infer mutagen numpy scipy
+C:\vdj-ai\Scripts\python.exe -m pip install all-in-one-infer mutagen numpy scipy tkinterdnd2
 
 echo.
 echo [4/4] Copying app files to C:\vdj-ai...
