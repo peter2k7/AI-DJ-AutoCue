@@ -60,6 +60,8 @@ jobs:
         shell: pwsh
         run: |
           $ffmpegPath = (Get-Command ffmpeg.exe).Source
+          $ffprobePath = Join-Path (Split-Path $ffmpegPath) "ffprobe.exe"
+          if (-not (Test-Path $ffprobePath)) { throw "Bundled ffprobe.exe missing beside ffmpeg.exe" }
           $mpvPath = $env:MPV_PATH
           $mpvDllPath = $env:MPV_DLL_PATH
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
@@ -77,10 +79,16 @@ jobs:
             --collect-all "tkinterdnd2" `
             --collect-submodules "torchaudio" `
             --collect-submodules "mutagen" `
+            --copy-metadata "numpy" `
+            --copy-metadata "torch" `
+            --copy-metadata "torchaudio" `
+            --copy-metadata "scipy" `
+            --copy-metadata "mutagen" `
             --hidden-import "scipy.signal" `
             --hidden-import "scipy.ndimage" `
             --hidden-import "tkinter.colorchooser" `
             --add-binary "$ffmpegPath;." `
+            --add-binary "$ffprobePath;." `
             --add-binary "$mpvPath;." `
             --add-binary "$mpvDllPath;." `
             --add-data "assets\powered-by-ixoye.png;assets" `
@@ -122,6 +130,7 @@ jobs:
       - name: Build macOS .app bundle with PyInstaller
         run: |
           FFMPEG_PATH=$(which ffmpeg)
+          FFPROBE_PATH=$(which ffprobe)
           MPV_PATH=$(which mpv)
           CUENET_ARG=""
           if [ -f "turbo_cuenet.pt" ]; then CUENET_ARG="--add-data=turbo_cuenet.pt:."; fi
@@ -135,10 +144,16 @@ jobs:
             --collect-all "tkinterdnd2" \
             --collect-submodules "torchaudio" \
             --collect-submodules "mutagen" \
+            --copy-metadata "numpy" \
+            --copy-metadata "torch" \
+            --copy-metadata "torchaudio" \
+            --copy-metadata "scipy" \
+            --copy-metadata "mutagen" \
             --hidden-import "scipy.signal" \
             --hidden-import "scipy.ndimage" \
             --hidden-import "tkinter.colorchooser" \
             --add-binary "$FFMPEG_PATH:." \
+            --add-binary "$FFPROBE_PATH:." \
             --add-binary "$MPV_PATH:." \
             --add-data "assets/powered-by-ixoye.png:assets" \
             $CUENET_ARG \

@@ -2228,15 +2228,27 @@ def effective_worker_count(value):
 
 
 def find_ffmpeg():
+    executable_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    search_roots = []
     if getattr(sys, "frozen", False):
-        bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-        if os.path.exists(bundled):
-            return bundled
+        search_roots.append(getattr(sys, "_MEIPASS", ""))
+        search_roots.append(os.path.dirname(os.path.abspath(sys.argv[0])))
+    search_roots.append(os.path.dirname(os.path.abspath(__file__)))
+
+    for root in filter(None, dict.fromkeys(search_roots)):
+        direct = os.path.join(root, executable_name)
+        if os.path.isfile(direct):
+            return direct
+        matches = glob.glob(os.path.join(root, "**", executable_name), recursive=True)
+        if matches:
+            return matches[0]
+
     if os.name == "nt":
         ff = glob.glob(
             os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffmpeg.exe"),
             recursive=True,
         )
+        ff = [path for path in ff if os.path.isfile(path)]
         if ff:
             return ff[0]
     else:
@@ -3441,11 +3453,22 @@ def _stamp_vdj_matroska_signature(filepath):
 
 
 def _find_ffprobe():
-    if FFMPEG_BIN and FFMPEG_BIN.lower() != "ffmpeg":
-        sibling = os.path.join(os.path.dirname(os.path.abspath(FFMPEG_BIN)), "ffprobe.exe" if os.name == "nt" else "ffprobe")
-        if os.path.isfile(sibling):
-            return sibling
-    return shutil.which("ffprobe") or "ffprobe"
+    executable_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+    search_roots = []
+    if getattr(sys, "frozen", False):
+        search_roots.append(getattr(sys, "_MEIPASS", ""))
+        search_roots.append(os.path.dirname(os.path.abspath(sys.argv[0])))
+    if FFMPEG_BIN and os.path.isabs(FFMPEG_BIN):
+        search_roots.append(os.path.dirname(os.path.abspath(FFMPEG_BIN)))
+
+    for root in filter(None, dict.fromkeys(search_roots)):
+        direct = os.path.join(root, executable_name)
+        if os.path.isfile(direct):
+            return direct
+        matches = glob.glob(os.path.join(root, "**", executable_name), recursive=True)
+        if matches:
+            return matches[0]
+    return shutil.which("ffprobe") or executable_name
 
 
 def _vdj_stems_are_valid(sidecar_path, source_path=None):
@@ -15276,6 +15299,19 @@ class AutoCueApp:
                     break
                 except importlib_metadata.PackageNotFoundError:
                     continue
+            if not version:
+                for candidate in candidates:
+                    try:
+                        module = sys.modules.get(candidate)
+                        if module is None:
+                            module = __import__(candidate)
+                        module_version = getattr(module, "__version__", "")
+                        if module_version:
+                            version = str(module_version)
+                            used_name = candidate
+                            break
+                    except (ImportError, AttributeError, OSError):
+                        continue
             if version:
                 results.append({"check": f"Package: {label}", "status": "PASS", "details": f"{used_name} {version}"})
             else:

@@ -127,6 +127,19 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
 
+    def test_packaged_ffmpeg_discovery_finds_bundled_binary(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ffmpeg_path = os.path.join(temp_dir, "ffmpeg.exe")
+            ffprobe_path = os.path.join(temp_dir, "ffprobe.exe")
+            with open(ffmpeg_path, "wb") as target:
+                target.write(b"ffmpeg")
+            with open(ffprobe_path, "wb") as target:
+                target.write(b"ffprobe")
+            with mock.patch.object(app.sys, "frozen", True, create=True), \
+                    mock.patch.object(app.sys, "_MEIPASS", temp_dir, create=True):
+                self.assertEqual(app.find_ffmpeg(), ffmpeg_path)
+                self.assertEqual(app._find_ffprobe(), ffprobe_path)
+
     def test_track_artwork_finds_adjacent_cover_file(self):
         from PIL import Image
 
