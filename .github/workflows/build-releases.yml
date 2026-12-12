@@ -73,6 +73,7 @@ jobs:
           $mpvPath = $env:MPV_PATH
           $mpvDllPath = $env:MPV_DLL_PATH
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
+          $cuenetOnnxArg = if (Test-Path "turbo_cuenet.onnx") { "--add-data=turbo_cuenet.onnx;." } else { "" }
           pyinstaller --noconfirm --clean --windowed --onedir `
             --name "AI-DJ-AutoCue" `
             --collect-all "allin1_infer" `
@@ -99,6 +100,7 @@ jobs:
             --add-binary "$mpvDllPath;." `
             --add-data "assets\powered-by-ixoye.png;assets" `
             $cuenetArg `
+            $cuenetOnnxArg `
             gui_autocue.py
           & "dist\AI-DJ-AutoCue\AI-DJ-AutoCue.exe" --self-test
           if ($LASTEXITCODE -ne 0) { throw "Packaged Windows self-test failed" }
@@ -142,7 +144,9 @@ jobs:
           FFPROBE_PATH=$(which ffprobe)
           MPV_PATH=$(which mpv)
           CUENET_ARG=""
+          CUENET_ONNX_ARG=""
           if [ -f "turbo_cuenet.pt" ]; then CUENET_ARG="--add-data=turbo_cuenet.pt:."; fi
+          if [ -f "turbo_cuenet.onnx" ]; then CUENET_ONNX_ARG="--add-data=turbo_cuenet.onnx:."; fi
           pyinstaller --noconfirm --clean --windowed --onedir \
             --name "AI-DJ-AutoCue" \
             --collect-all "allin1_infer" \
@@ -165,6 +169,7 @@ jobs:
             --add-binary "$MPV_PATH:." \
             --add-data "assets/powered-by-ixoye.png:assets" \
             $CUENET_ARG \
+            $CUENET_ONNX_ARG \
             gui_autocue.py
           "dist/AI-DJ-AutoCue.app/Contents/MacOS/AI-DJ-AutoCue" --self-test
           ditto -c -k --sequesterRsrc --keepParent "dist/AI-DJ-AutoCue.app" "AI-DJ-AutoCue-macOS-arm64.zip"

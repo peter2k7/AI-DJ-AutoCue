@@ -2205,6 +2205,8 @@ def get_compute_device():
             return dml_dev, f"DirectML GPU ({dml_name})", 1, 1
         except Exception:
             pass
+    if _ort is not None and "DmlExecutionProvider" in _ort.get_available_providers():
+        return "onnx-dml", "DirectML GPU (ONNX Runtime)", 1, 1
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps", "Apple Silicon GPU (MPS)", 1, 1
     try:
@@ -2215,7 +2217,7 @@ def get_compute_device():
     return "cpu", f"CPU ({threads} threads)", 1, rec_workers
 
 COMPUTE_DEVICE, COMPUTE_LABEL, RECOMMENDED_BATCH, RECOMMENDED_WORKERS = get_compute_device()
-IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str)
+IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str) or str(COMPUTE_DEVICE).casefold() == "onnx-dml"
 ACCELERATED_BACKEND = IS_DIRECTML or str(COMPUTE_DEVICE).casefold() in ("cuda", "mps")
 
 
@@ -3899,6 +3901,41 @@ class _TurboCueNet(torch.nn.Module):
         return self.sec_head(h_seq).transpose(1, 2), self.bnd_head(h_seq).squeeze(-1)
 
 _TURBO_NET_CACHE = {"loaded": False, "model": None, "classes": None}
+_TURBO_ONNX_CACHE = {"session": None, "failed": False}
+
+
+def _turbo_model_path(filename):
+    candidates = [
+        os.path.join(getattr(sys, "_MEIPASS", ""), filename),
+        os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), filename),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), filename),
+    ]
+    return next((path for path in candidates if path and os.path.isfile(path)), None)
+
+
+def _get_turbo_onnx_session():
+    if _TURBO_ONNX_CACHE["session"] is not None or _TURBO_ONNX_CACHE["failed"]:
+        return _TURBO_ONNX_CACHE["session"]
+    model_path = _turbo_model_path("turbo_cuenet.onnx")
+    if model_path is None or _ort is None or "DmlExecutionProvider" not in _ort.get_available_providers():
+        _TURBO_ONNX_CACHE["failed"] = True
+        return None
+    try:
+        options = _ort.SessionOptions()
+        options.enable_mem_pattern = False
+        options.execution_mode = _ort.ExecutionMode.ORT_SEQUENTIAL
+        session = _ort.InferenceSession(
+            model_path,
+            sess_options=options,
+            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        _TURBO_ONNX_CACHE["session"] = session
+        return session
+    except Exception as exc:
+        _write_crash_log(f"Turbo ONNX DirectML initialization failed; using CPU: {exc}")
+        _TURBO_ONNX_CACHE["failed"] = True
+        return None
+
 
 def _get_turbo_cuenet(device="cpu"):
     if _TURBO_NET_CACHE["loaded"]:
@@ -3930,7 +3967,8 @@ def _get_turbo_cuenet(device="cpu"):
     except Exception:
         return None, None
 def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
-    dev = _resolve_turbo_device(device)
+    onnx_session = _get_turbo_onnx_session() if str(device).casefold() == "onnx-dml" else None
+    dev = torch.device("cpu") if onnx_session is not None else _resolve_turbo_device(device)
     mdl, classes = _get_turbo_cuenet(dev)
     if mdl is None:
         return None
@@ -3983,12 +4021,29 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
             _norm(bass), _norm(mid), _norm(high), _norm(perc),
         ], dim=0).unsqueeze(0)
 
-        genre_id = torch.tensor([normalize_genre(genre)], dtype=torch.long, device=dev)
-        try:
-            sec_logits, bnd_logits = mdl(feats.to(dev), genre_id)
-        except Exception:
-            mdl = mdl.to("cpu")
-            sec_logits, bnd_logits = mdl(feats.cpu(), genre_id.cpu())
+        genre_index = int(normalize_genre(genre))
+        if onnx_session is not None:
+            try:
+                sec_values, bnd_values = onnx_session.run(
+                    None,
+                    {
+                        "features": feats.cpu().numpy().astype(np.float32, copy=False),
+                        "genre": np.asarray([genre_index], dtype=np.int64),
+                    },
+                )
+                sec_logits = torch.from_numpy(sec_values)
+                bnd_logits = torch.from_numpy(bnd_values)
+            except Exception as exc:
+                _write_crash_log(f"Turbo ONNX DirectML inference failed; retrying CPU: {exc}")
+                genre_id = torch.tensor([genre_index], dtype=torch.long)
+                sec_logits, bnd_logits = mdl(feats.cpu(), genre_id)
+        else:
+            genre_id = torch.tensor([genre_index], dtype=torch.long, device=dev)
+            try:
+                sec_logits, bnd_logits = mdl(feats.to(dev), genre_id)
+            except Exception:
+                mdl = mdl.to("cpu")
+                sec_logits, bnd_logits = mdl(feats.cpu(), genre_id.cpu())
 
         sec_probs = torch.softmax(sec_logits.squeeze(0), dim=0).cpu().numpy()
         bnd_probs = torch.sigmoid(bnd_logits.squeeze(0)).cpu().numpy()
@@ -15338,6 +15393,13 @@ class AutoCueApp:
             gpu_status = "WARN"
         results.append({"check": "Compute / GPU", "status": gpu_status, "details": gpu_detail})
 
+        onnx_model_path = _turbo_model_path("turbo_cuenet.onnx")
+        if str(COMPUTE_DEVICE).casefold() == "onnx-dml" and onnx_model_path:
+            results.append({
+                "check": "TurboCueNet DirectML",
+                "status": "PASS",
+                "details": f"ONNX DirectML acceleration ready · {os.path.getsize(onnx_model_path) / (1024 * 1024):.1f} MB model",
+            })
         model_paths = [
             os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "turbo_cuenet.pt"),
             os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "turbo_cuenet.pt"),
