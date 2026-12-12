@@ -25,10 +25,14 @@ echo.
 echo [3/4] Detecting GPU (NVIDIA CUDA / AMD Radeon / Intel Arc) and installing AI packages...
 C:\vdj-ai\Scripts\python.exe -m pip install --upgrade pip
 
+set "HAS_NVIDIA=0"
 where nvidia-smi >nul 2>nul
-if %errorlevel% equ 0 (
-    echo   -^> NVIDIA GPU detected! Installing pinned CUDA-accelerated PyTorch...
-    C:\vdj-ai\Scripts\python.exe -m pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu124
+if %errorlevel% equ 0 set "HAS_NVIDIA=1"
+if exist "C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe" set "HAS_NVIDIA=1"
+if "%HAS_NVIDIA%"=="1" (
+    echo   -^> NVIDIA GPU detected! Replacing any stale CPU/DirectML Torch build with pinned CUDA PyTorch...
+    C:\vdj-ai\Scripts\python.exe -m pip uninstall -y torch-directml torchvision
+    C:\vdj-ai\Scripts\python.exe -m pip install --force-reinstall --no-cache-dir torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu124
     C:\vdj-ai\Scripts\python.exe -m pip install -r "%~dp0requirements-release-common.txt"
 ) else (
     echo   -^> Checking for AMD Radeon / Intel Arc GPU (DirectML) or CPU...
