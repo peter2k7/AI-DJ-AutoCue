@@ -129,8 +129,9 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
 
     def test_packaged_ffmpeg_discovery_finds_bundled_binary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            ffmpeg_path = os.path.join(temp_dir, "ffmpeg.exe")
-            ffprobe_path = os.path.join(temp_dir, "ffprobe.exe")
+            executable_suffix = ".exe" if os.name == "nt" else ""
+            ffmpeg_path = os.path.join(temp_dir, f"ffmpeg{executable_suffix}")
+            ffprobe_path = os.path.join(temp_dir, f"ffprobe{executable_suffix}")
             with open(ffmpeg_path, "wb") as target:
                 target.write(b"ffmpeg")
             with open(ffprobe_path, "wb") as target:
