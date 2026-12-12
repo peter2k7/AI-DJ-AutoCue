@@ -180,9 +180,37 @@ jobs:
           name: AI-DJ-AutoCue-macOS-arm64
           path: AI-DJ-AutoCue-macOS-arm64.zip
 
+  package-windows-cuda-source:
+    name: Package Windows CUDA Source Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create CUDA installer source ZIP
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "AI-DJ-AutoCue-Windows-CUDA-Source"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          @(
+            "gui_autocue.py", "train_turbo_model.py", "run.bat", "install.bat",
+            "README.md", "requirements-release-common.txt",
+            "requirements-release-windows.txt", "requirements-release-macos.txt",
+            "turbo_cuenet.pt"
+          ) | ForEach-Object { Copy-Item $_ -Destination $stage -Force }
+          Copy-Item "assets" -Destination $stage -Recurse -Force
+          if (Test-Path "docs") { Copy-Item "docs" -Destination $stage -Recurse -Force }
+          Compress-Archive -Path $stage -DestinationPath "AI-DJ-AutoCue-Windows-CUDA-Source.zip"
+
+      - name: Upload Windows CUDA source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-AutoCue-Windows-CUDA-Source
+          path: AI-DJ-AutoCue-Windows-CUDA-Source.zip
+
   publish-release:
     name: Attach Binaries to GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, package-windows-cuda-source]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -196,4 +224,5 @@ jobs:
         with:
           files: |
             AI-DJ-AutoCue-Windows-x64.zip
+            AI-DJ-AutoCue-Windows-CUDA-Source.zip
             AI-DJ-AutoCue-macOS-arm64.zip

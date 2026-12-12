@@ -10,7 +10,8 @@ AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an A
 
 ## Download Standalone Apps (No Python Required)
   **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**
-  - **Windows:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
+  - **Windows NVIDIA CUDA:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.zip`, extract it, run `install.bat` once, then launch with `run.bat`. This is the full source installer shown in the CUDA screenshots; it installs CUDA 12.4 Torch and displays the NVIDIA card and VRAM.
+  - **Windows compact standalone:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 
 > **GPU note:** the compact standalone Windows release detects NVIDIA, AMD, and Intel adapters through DirectML and uses DirectML for stem separation. Turbo cue scans use an optimized 3.3 MB ONNX CPU path because recurrent GRU inference was slower on DirectML; this preserves Turbo speed without shipping CUDA. NVIDIA users can optionally download the source (**Code → Download ZIP**), run `install.bat`, and launch with `run.bat` for full CUDA 12.4 Torch acceleration. Shipping CUDA inside the standalone ZIP would add more than a gigabyte of NVIDIA runtime DLLs.
