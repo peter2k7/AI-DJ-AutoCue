@@ -2227,6 +2227,13 @@ def effective_worker_count(value):
         return RECOMMENDED_WORKERS
 
 
+def _usable_media_binary(path):
+    try:
+        return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 1024 * 1024
+    except OSError:
+        return False
+
+
 def find_ffmpeg():
     executable_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     search_roots = []
@@ -2237,9 +2244,10 @@ def find_ffmpeg():
 
     for root in filter(None, dict.fromkeys(search_roots)):
         direct = os.path.join(root, executable_name)
-        if os.path.isfile(direct):
+        if _usable_media_binary(direct):
             return direct
         matches = glob.glob(os.path.join(root, "**", executable_name), recursive=True)
+        matches = [path for path in matches if _usable_media_binary(path)]
         if matches:
             return matches[0]
 
@@ -2248,7 +2256,7 @@ def find_ffmpeg():
             os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*FFmpeg*\**\bin\ffmpeg.exe"),
             recursive=True,
         )
-        ff = [path for path in ff if os.path.isfile(path)]
+        ff = [path for path in ff if _usable_media_binary(path)]
         if ff:
             return ff[0]
     else:
@@ -3463,9 +3471,10 @@ def _find_ffprobe():
 
     for root in filter(None, dict.fromkeys(search_roots)):
         direct = os.path.join(root, executable_name)
-        if os.path.isfile(direct):
+        if _usable_media_binary(direct):
             return direct
         matches = glob.glob(os.path.join(root, "**", executable_name), recursive=True)
+        matches = [path for path in matches if _usable_media_binary(path)]
         if matches:
             return matches[0]
     return shutil.which("ffprobe") or executable_name

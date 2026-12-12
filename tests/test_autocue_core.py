@@ -133,9 +133,9 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             ffmpeg_path = os.path.join(temp_dir, f"ffmpeg{executable_suffix}")
             ffprobe_path = os.path.join(temp_dir, f"ffprobe{executable_suffix}")
             with open(ffmpeg_path, "wb") as target:
-                target.write(b"ffmpeg")
+                target.write(b"M" * (1024 * 1024 + 1))
             with open(ffprobe_path, "wb") as target:
-                target.write(b"ffprobe")
+                target.write(b"P" * (1024 * 1024 + 1))
             with mock.patch.object(app.sys, "frozen", True, create=True), \
                     mock.patch.object(app.sys, "_MEIPASS", temp_dir, create=True):
                 self.assertEqual(app.find_ffmpeg(), ffmpeg_path)
