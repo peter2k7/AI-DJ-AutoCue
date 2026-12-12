@@ -10,7 +10,7 @@ AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an A
 
 ## Download Standalone Apps (No Python Required)
   **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**
-  - **Windows NVIDIA CUDA:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.zip`, extract it, run `install.bat` once, then launch with `run.bat`. This is the full source installer shown in the CUDA screenshots; it installs CUDA 12.4 Torch and displays the NVIDIA card and VRAM.
+  - **Windows NVIDIA CUDA:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.7z`, extract it with 7-Zip, run `install.bat` once, then launch with `run.bat`. The 7z format avoids Chrome blocking archives that contain BAT installer files. This is the full CUDA source installer shown in the screenshots.
   - **Windows compact standalone:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 

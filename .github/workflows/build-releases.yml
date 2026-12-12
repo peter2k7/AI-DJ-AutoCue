@@ -200,13 +200,14 @@ jobs:
           ) | ForEach-Object { Copy-Item $_ -Destination $stage -Force }
           Copy-Item "assets" -Destination $stage -Recurse -Force
           if (Test-Path "docs") { Copy-Item "docs" -Destination $stage -Recurse -Force }
-          Compress-Archive -Path $stage -DestinationPath "AI-DJ-AutoCue-Windows-CUDA-Source.zip"
+          & 7z a -t7z -mx=7 "AI-DJ-AutoCue-Windows-CUDA-Source.7z" $stage
+          if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
 
       - name: Upload Windows CUDA source artifact
         uses: actions/upload-artifact@v4
         with:
           name: AI-DJ-AutoCue-Windows-CUDA-Source
-          path: AI-DJ-AutoCue-Windows-CUDA-Source.zip
+          path: AI-DJ-AutoCue-Windows-CUDA-Source.7z
 
   publish-release:
     name: Attach Binaries to GitHub Release
@@ -214,6 +215,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Remove Chrome-blocked CUDA ZIP asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete-asset "$GITHUB_REF_NAME" "AI-DJ-AutoCue-Windows-CUDA-Source.zip" -y || true
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -224,5 +231,5 @@ jobs:
         with:
           files: |
             AI-DJ-AutoCue-Windows-x64.zip
-            AI-DJ-AutoCue-Windows-CUDA-Source.zip
+            AI-DJ-AutoCue-Windows-CUDA-Source.7z
             AI-DJ-AutoCue-macOS-arm64.zip
