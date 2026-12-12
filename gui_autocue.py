@@ -2370,14 +2370,35 @@ def _touch_lru(cache, key):
 
 def _raw_ffmpeg_decode(uri):
     sr = 44100
+    if not _usable_media_binary(FFMPEG_BIN):
+        raise RuntimeError(
+            f"FFmpeg binary is missing or invalid: {FFMPEG_BIN}. "
+            f"Use the crash log or reinstall the Windows package."
+        )
     si = subprocess.STARTUPINFO() if os.name == "nt" else None
     if si:
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     cmd = [
-        FFMPEG_BIN, "-v", "error", "-i", str(uri),
-        "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(sr), "-"
+        FFMPEG_BIN, "-nostdin", "-v", "error", "-threads", "1", "-i", str(uri),
+        "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(sr), "-"
     ]
-    raw = subprocess.check_output(cmd, startupinfo=si)
+    try:
+        completed = subprocess.run(
+            cmd,
+            startupinfo=si,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"FFmpeg decode process could not start: {exc}") from exc
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"FFmpeg decode failed for {os.path.basename(str(uri))} "
+            f"(exit {completed.returncode}){': ' + stderr if stderr else ''}"
+        )
+    raw = completed.stdout
     audio = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).T.copy()
     return torch.from_numpy(audio), sr
 
@@ -17772,7 +17793,11 @@ class AutoCueApp:
         try:
             self.worker(target)
         except Exception as exc:
+            import traceback
+            trace = traceback.format_exc()
+            _write_crash_log(f"Scan/job failed: {target}\n{trace}")
             self.log(f"Job failed: {exc}")
+            self.log(f"Crash details saved to: {_CRASH_LOG_PATH}")
             self._set_active_job_state("failed")
             self.root.after(0, lambda: self.status_var.set("Job failed — review the console and retry"))
         else:

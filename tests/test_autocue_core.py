@@ -127,6 +127,17 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
 
+    def test_ffmpeg_decode_uses_thread_limit_and_reports_errors(self):
+        with mock.patch.object(app, "_usable_media_binary", return_value=True), \
+                mock.patch.object(app, "FFMPEG_BIN", "ffmpeg.exe", create=True), \
+                mock.patch.object(app.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"unsupported format")
+            with self.assertRaisesRegex(RuntimeError, "unsupported format"):
+                app._raw_ffmpeg_decode("track.mp4")
+            command = run.call_args.args[0]
+            self.assertIn("-threads", command)
+            self.assertIn("1", command)
+
     def test_directml_turbo_device_uses_cpu(self):
         with mock.patch.object(app, "IS_DIRECTML", True, create=True):
             device = app._resolve_turbo_device(app.COMPUTE_DEVICE)
