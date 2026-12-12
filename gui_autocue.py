@@ -17869,6 +17869,16 @@ class AutoCueApp:
         eta = "calculating" if processed <= 0 else self._format_duration(elapsed / processed * remaining)
         self.status_var.set(f"{processed}/{total} tracks  •  ETA {eta}")
 
+    def start_track_progress(self):
+        self.prog.stop()
+        self.prog.config(mode="indeterminate", maximum=100, value=0)
+        self.prog.start(45)
+
+    def finish_track_progress(self, processed, total, elapsed=0.0):
+        self.prog.stop()
+        self.prog.config(mode="determinate", maximum=max(1, total), value=processed)
+        self.set_progress_status(processed, total, elapsed)
+
     @staticmethod
     def _format_duration(seconds):
         seconds = max(0, int(round(seconds)))
@@ -18105,7 +18115,7 @@ class AutoCueApp:
                     if isinstance(item_res, Exception):
                         self.log(f"  -> Error ({os.path.basename(fp)}): {item_res}")
                         self._update_result_item(fp, "failed", profile=profile, error=str(item_res), outputs=str(item_res))
-                        self.root.after(0, lambda v=processed: (self.prog.config(value=v), self.set_progress_status(v, total, time.perf_counter() - batch_start)))
+                        self.root.after(0, lambda v=processed: self.finish_track_progress(v, total, time.perf_counter() - batch_start))
                         continue
 
                     res, audio_cache = item_res
@@ -18196,7 +18206,7 @@ class AutoCueApp:
                                     error="; ".join(item["message"] for item in cue_health["findings"] if item["severity"] == "ERROR"),
                                 )
                                 self.log(f"  -> [{processed}/{total}] {os.path.basename(fp)} blocked by cue health errors{stem_note}")
-                                self.root.after(0, lambda v=processed: (self.prog.config(value=v), self.set_progress_status(v, total, time.perf_counter() - batch_start)))
+                                self.root.after(0, lambda v=processed: self.finish_track_progress(v, total, time.perf_counter() - batch_start))
                                 continue
                             if self.ser_var.get() and fp.lower().endswith((".mp3", ".flac", ".aif", ".aiff")):
                                 try:
@@ -18233,7 +18243,7 @@ class AutoCueApp:
                         f"  -> [{processed}/{total}] {os.path.basename(fp)} "
                         f"({per_track:.1f}s | avg {avg_speed:.1f}s/track){cue_summary}{stem_note}"
                     )
-                    self.root.after(0, lambda v=processed: (self.prog.config(value=v), self.set_progress_status(v, total, time.perf_counter() - batch_start)))
+                    self.root.after(0, lambda v=processed: self.finish_track_progress(v, total, time.perf_counter() - batch_start))
 
         def _analyze_chunk(chunk):
             if self.stop_event.is_set():
@@ -18264,6 +18274,7 @@ class AutoCueApp:
                     for nxt_fp, _, _ in chunks[c_idx + 1]:
                         prefetch_audio(nxt_fp)
                 self.log(f"[{processed + 1}-{processed + len(chunk)}/{total}] Processing {len(chunk)} track(s)...")
+                self.root.after(0, self.start_track_progress)
                 _, results, elapsed = _analyze_chunk(chunk)
                 if self.stop_event.is_set() or results is None:
                     self.log("Stopped by user.")
@@ -18284,6 +18295,7 @@ class AutoCueApp:
                         self.log("Stopped by user.")
                         break
                     win_chunks = chunks[w_start:w_start + window_size]
+                    self.root.after(0, self.start_track_progress)
                     futures = [pool.submit(_analyze_chunk, ch) for ch in win_chunks]
                     for fut in futures:
                         ch, results, elapsed = fut.result()
@@ -18334,7 +18346,13 @@ class AutoCueApp:
             final_status = f"Completed  •  {processed} track{'s' if processed != 1 else ''}"
         else:
             final_status = "Stopped"
-        self.root.after(0, lambda: (self.sbtn.config(state="normal"), self.xbtn.config(state="disabled"), self.status_var.set(final_status)))
+        self.root.after(0, lambda: (
+            self.prog.stop(),
+            self.prog.config(mode="determinate", maximum=max(1, total), value=processed),
+            self.sbtn.config(state="normal"),
+            self.xbtn.config(state="disabled"),
+            self.status_var.set(final_status),
+        ))
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
