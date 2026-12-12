@@ -2184,6 +2184,35 @@ def _resolve_torch_device(device):
         return device
     return torch.device("cpu")
 
+def _windows_directml_gpu_name():
+    if os.name != "nt":
+        return ""
+    try:
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '|'",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        names = [name.strip() for name in completed.stdout.split("|") if name.strip()]
+        priority = ("NVIDIA", "Radeon", "AMD", "Intel Arc", "Intel")
+        for marker in priority:
+            match = next((name for name in names if marker.casefold() in name.casefold()), None)
+            if match:
+                return match
+        return names[0] if names else ""
+    except (OSError, subprocess.SubprocessError, TimeoutError):
+        return ""
+
+
 def get_compute_device():
     threads = os.cpu_count() or 4
     if torch.cuda.is_available():
@@ -2206,7 +2235,8 @@ def get_compute_device():
         except Exception:
             pass
     if _ort is not None and "DmlExecutionProvider" in _ort.get_available_providers():
-        return "onnx-dml", "DirectML GPU (ONNX Runtime)", 1, 1
+        adapter_name = _windows_directml_gpu_name()
+        return "onnx-dml", f"DirectML GPU ({adapter_name or 'ONNX Runtime'})", 1, 1
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps", "Apple Silicon GPU (MPS)", 1, 1
     try:
@@ -3917,7 +3947,7 @@ def _get_turbo_onnx_session():
     if _TURBO_ONNX_CACHE["session"] is not None or _TURBO_ONNX_CACHE["failed"]:
         return _TURBO_ONNX_CACHE["session"]
     model_path = _turbo_model_path("turbo_cuenet.onnx")
-    if model_path is None or _ort is None or "DmlExecutionProvider" not in _ort.get_available_providers():
+    if model_path is None or _ort is None:
         _TURBO_ONNX_CACHE["failed"] = True
         return None
     try:
@@ -3927,12 +3957,12 @@ def _get_turbo_onnx_session():
         session = _ort.InferenceSession(
             model_path,
             sess_options=options,
-            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            providers=["CPUExecutionProvider"],
         )
         _TURBO_ONNX_CACHE["session"] = session
         return session
     except Exception as exc:
-        _write_crash_log(f"Turbo ONNX DirectML initialization failed; using CPU: {exc}")
+        _write_crash_log(f"Turbo ONNX CPU initialization failed; using PyTorch CPU: {exc}")
         _TURBO_ONNX_CACHE["failed"] = True
         return None
 
@@ -3967,7 +3997,11 @@ def _get_turbo_cuenet(device="cpu"):
     except Exception:
         return None, None
 def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
-    onnx_session = _get_turbo_onnx_session() if str(device).casefold() == "onnx-dml" else None
+    onnx_session = (
+        _get_turbo_onnx_session()
+        if str(device).casefold() not in ("cuda", "mps")
+        else None
+    )
     dev = torch.device("cpu") if onnx_session is not None else _resolve_turbo_device(device)
     mdl, classes = _get_turbo_cuenet(dev)
     if mdl is None:
@@ -15382,6 +15416,9 @@ class AutoCueApp:
         elif _torch_dml is not None:
             gpu_detail = "DirectML available"
             gpu_status = "PASS"
+        elif str(COMPUTE_DEVICE).casefold() == "onnx-dml":
+            gpu_detail = COMPUTE_LABEL
+            gpu_status = "PASS"
         elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
             gpu_detail = "Apple MPS available"
             gpu_status = "PASS"
@@ -15394,11 +15431,11 @@ class AutoCueApp:
         results.append({"check": "Compute / GPU", "status": gpu_status, "details": gpu_detail})
 
         onnx_model_path = _turbo_model_path("turbo_cuenet.onnx")
-        if str(COMPUTE_DEVICE).casefold() == "onnx-dml" and onnx_model_path:
+        if onnx_model_path:
             results.append({
-                "check": "TurboCueNet DirectML",
+                "check": "TurboCueNet ONNX",
                 "status": "PASS",
-                "details": f"ONNX DirectML acceleration ready · {os.path.getsize(onnx_model_path) / (1024 * 1024):.1f} MB model",
+                "details": f"Optimized CPU GRU path · {os.path.getsize(onnx_model_path) / (1024 * 1024):.1f} MB model; DirectML retained for stem separation",
             })
         model_paths = [
             os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "turbo_cuenet.pt"),

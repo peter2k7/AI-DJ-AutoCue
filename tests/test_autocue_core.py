@@ -138,6 +138,15 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             self.assertIn("-threads", command)
             self.assertIn("1", command)
 
+    def test_directml_gpu_name_prefers_nvidia_adapter(self):
+        completed = types.SimpleNamespace(stdout="Intel(R) UHD Graphics|NVIDIA GeForce RTX 3070 Laptop GPU")
+        with mock.patch.object(app.os, "name", "nt"), \
+                mock.patch.object(app.subprocess, "run", return_value=completed):
+            self.assertEqual(
+                app._windows_directml_gpu_name(),
+                "NVIDIA GeForce RTX 3070 Laptop GPU",
+            )
+
     def test_directml_turbo_device_uses_cpu(self):
         with mock.patch.object(app, "IS_DIRECTML", True, create=True):
             device = app._resolve_turbo_device(app.COMPUTE_DEVICE)

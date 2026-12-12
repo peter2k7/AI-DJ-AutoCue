@@ -13,7 +13,7 @@ AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an A
   - **Windows:** Download `AI-DJ-AutoCue-Windows-x64.zip`, extract it, and run `AI-DJ-AutoCue.exe` *(if SmartScreen prompts, click **More info -> Run anyway**)*.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 
-> **GPU note:** the compact standalone Windows release uses a 3.3 MB ONNX model with ONNX Runtime DirectML for Turbo cue inference on NVIDIA, AMD, and Intel GPUs, then falls back to CPU if DirectML is unavailable. NVIDIA users can optionally download the source (**Code → Download ZIP**), run `install.bat`, and launch with `run.bat` for full CUDA 12.4 Torch acceleration. Shipping CUDA inside the standalone ZIP would add more than a gigabyte of NVIDIA runtime DLLs.
+> **GPU note:** the compact standalone Windows release detects NVIDIA, AMD, and Intel adapters through DirectML and uses DirectML for stem separation. Turbo cue scans use an optimized 3.3 MB ONNX CPU path because recurrent GRU inference was slower on DirectML; this preserves Turbo speed without shipping CUDA. NVIDIA users can optionally download the source (**Code → Download ZIP**), run `install.bat`, and launch with `run.bat` for full CUDA 12.4 Torch acceleration. Shipping CUDA inside the standalone ZIP would add more than a gigabyte of NVIDIA runtime DLLs.
 
 
 ## Acknowledgments
