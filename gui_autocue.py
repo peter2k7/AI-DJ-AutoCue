@@ -157,7 +157,10 @@ def cleanup_mpv_processes():
 atexit.register(cleanup_mpv_processes)
 
 try:
-    import torch_directml as _torch_dml
+    if getattr(sys, "frozen", False) and os.name == "nt":
+        _torch_dml = None
+    else:
+        import torch_directml as _torch_dml
 except Exception:
     _torch_dml = None
 

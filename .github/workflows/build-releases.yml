@@ -75,6 +75,9 @@ jobs:
             --name "AI-DJ-AutoCue" `
             --collect-all "allin1_infer" `
             --collect-all "demucs_infer" `
+            --collect-all "torch" `
+            --collect-all "torchvision" `
+            --collect-all "torchaudio" `
             --collect-all "torch_directml" `
             --collect-all "onnxruntime" `
             --collect-all "onnx" `
@@ -144,6 +147,9 @@ jobs:
             --name "AI-DJ-AutoCue" \
             --collect-all "allin1_infer" \
             --collect-all "demucs_infer" \
+            --collect-all "torch" \
+            --collect-all "torchvision" \
+            --collect-all "torchaudio" \
             --collect-all "julius" \
             --collect-all "hydra" \
             --collect-all "omegaconf" \
