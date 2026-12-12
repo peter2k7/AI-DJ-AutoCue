@@ -3,6 +3,7 @@ import binascii
 import atexit
 import colorsys
 import copy
+import faulthandler
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -2218,6 +2219,12 @@ IS_DIRECTML = not isinstance(COMPUTE_DEVICE, str)
 ACCELERATED_BACKEND = IS_DIRECTML or str(COMPUTE_DEVICE).casefold() in ("cuda", "mps")
 
 
+def _resolve_turbo_device(device):
+    if IS_DIRECTML:
+        return torch.device("cpu")
+    return _resolve_torch_device(device)
+
+
 def effective_worker_count(value):
     if ACCELERATED_BACKEND:
         return 1
@@ -2229,8 +2236,11 @@ def effective_worker_count(value):
 
 def _usable_media_binary(path):
     try:
-        return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 1024 * 1024
-    except OSError:
+        if not path:
+            return False
+        resolved = shutil.which(path) if os.path.dirname(str(path)) == "" else path
+        return bool(resolved) and os.path.isfile(resolved) and os.path.getsize(resolved) > 1024 * 1024
+    except (OSError, TypeError):
         return False
 
 
@@ -2766,6 +2776,34 @@ def _newest_existing_path(paths):
 CONFIG_PATH = _newest_existing_path((LEGACY_CONFIG_PATH, FALLBACK_CONFIG_PATH)) or FALLBACK_CONFIG_PATH
 JOB_STATE_PATH = _newest_existing_path((LEGACY_JOB_STATE_PATH, FALLBACK_JOB_STATE_PATH)) or FALLBACK_JOB_STATE_PATH
 BACKUP_DIR_PATH = LEGACY_BACKUP_DIR_PATH if os.path.isdir(LEGACY_BACKUP_DIR_PATH) else FALLBACK_BACKUP_DIR_PATH
+
+_CRASH_LOG_PATH = os.path.join(USER_DATA_DIRECTORY, "crash.log")
+try:
+    os.makedirs(USER_DATA_DIRECTORY, exist_ok=True)
+    _CRASH_LOG_FILE = open(_CRASH_LOG_PATH, "a", encoding="utf-8")
+    faulthandler.enable(_CRASH_LOG_FILE)
+except (OSError, ValueError):
+    _CRASH_LOG_FILE = None
+
+
+def _write_crash_log(message):
+    if _CRASH_LOG_FILE is None:
+        return
+    try:
+        _CRASH_LOG_FILE.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        _CRASH_LOG_FILE.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _python_unhandled_exception_hook(exc_type, exc_value, exc_traceback):
+    import traceback
+    trace = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+    _write_crash_log(trace)
+    traceback.print_exception(exc_type, exc_value, exc_traceback)
+
+
+sys.excepthook = _python_unhandled_exception_hook
 _DATA_ISSUES = []
 _DATA_ISSUE_CALLBACK = None
 
@@ -3852,7 +3890,7 @@ def _get_turbo_cuenet(device="cpu"):
     if not os.path.exists(weights_path):
         return None, None
     try:
-        dev = _resolve_torch_device(device)
+        dev = _resolve_turbo_device(device)
         ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
         classes = ckpt.get("classes", ["trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro"])
         genre_labels = ckpt.get("genre_families", GENRE_FAMILIES)
@@ -3871,7 +3909,7 @@ def _get_turbo_cuenet(device="cpu"):
     except Exception:
         return None, None
 def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
-    dev = _resolve_torch_device(device)
+    dev = _resolve_turbo_device(device)
     mdl, classes = _get_turbo_cuenet(dev)
     if mdl is None:
         return None
@@ -17854,6 +17892,12 @@ class AutoCueApp:
             est_sec += 8.0
             eta_str = estimate_scan_stats(total, "fast")[1]
         self.log(f"Estimated speed: ~{est_sec:.1f}s/track | Est. total time for {total} track(s): ~{eta_str}")
+        if not _usable_media_binary(FFMPEG_BIN):
+            raise RuntimeError(
+                f"FFmpeg is missing or invalid. Expected a real executable, not a shim. FFMPEG_BIN={FFMPEG_BIN}. "
+                f"Crash log: {_CRASH_LOG_PATH}"
+            )
+
         stem_provider = None
         infer_dev = "cpu" if IS_DIRECTML else COMPUTE_DEVICE
         if do_cues and profile != "turbo":

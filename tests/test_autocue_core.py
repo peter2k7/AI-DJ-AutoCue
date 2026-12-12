@@ -127,6 +127,11 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
 
+    def test_directml_turbo_device_uses_cpu(self):
+        with mock.patch.object(app, "IS_DIRECTML", True, create=True):
+            device = app._resolve_turbo_device(app.COMPUTE_DEVICE)
+            self.assertEqual(str(device), "cpu")
+
     def test_packaged_ffmpeg_discovery_finds_bundled_binary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             executable_suffix = ".exe" if os.name == "nt" else ""
