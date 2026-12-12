@@ -131,7 +131,7 @@ Retraining needs at least 10 valid tracks with corrected cues. Restart AI Auto-C
 ## Requirements
 - **Windows 10 / 11 (64-bit)** or **macOS (Apple Silicon M1–M4 & Intel)**
 - **Python 3.10 – 3.13** ([Download from python.org](https://python.org) — on Windows, check **"Add Python to PATH"** during setup)
-- *(Optional)* NVIDIA GPU (Windows CUDA) or Apple Silicon GPU (macOS MPS) for fast ~3-second track analysis (also runs on CPU)
+- *(Optional)* NVIDIA GPU (Windows CUDA) or AMD GPU (Windows AMD CPU) or Apple Silicon GPU (macOS MPS) for fast ~3-second track analysis (also runs on CPU)
 
 ---
 
