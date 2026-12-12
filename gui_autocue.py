@@ -2236,7 +2236,7 @@ def get_compute_device():
             pass
     if _ort is not None and "DmlExecutionProvider" in _ort.get_available_providers():
         adapter_name = _windows_directml_gpu_name()
-        return "onnx-dml", f"DirectML GPU ({adapter_name or 'ONNX Runtime'})", 1, 1
+        return "onnx-dml", adapter_name or "DirectML-compatible GPU", 1, 1
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps", "Apple Silicon GPU (MPS)", 1, 1
     try:
