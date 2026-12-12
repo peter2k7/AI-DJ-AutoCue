@@ -141,6 +141,7 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
     def test_directml_gpu_name_prefers_nvidia_adapter(self):
         completed = types.SimpleNamespace(stdout="Intel(R) UHD Graphics|NVIDIA GeForce RTX 3070 Laptop GPU")
         with mock.patch.object(app.os, "name", "nt"), \
+                mock.patch.object(app.shutil, "which", return_value=None), \
                 mock.patch.object(app.subprocess, "run", return_value=completed):
             self.assertEqual(
                 app._windows_directml_gpu_name(),

@@ -2188,6 +2188,26 @@ def _windows_directml_gpu_name():
     if os.name != "nt":
         return ""
     try:
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi:
+            completed = subprocess.run(
+                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            row = completed.stdout.strip().splitlines()[0] if completed.stdout.strip() else ""
+            fields = [field.strip() for field in row.split(",", 1)]
+            if fields and fields[0]:
+                if len(fields) > 1:
+                    try:
+                        vram_gb = float(fields[1]) / 1024.0
+                        return f"{fields[0]} ({vram_gb:.1f} GB VRAM)"
+                    except ValueError:
+                        pass
+                return fields[0]
         completed = subprocess.run(
             [
                 "powershell.exe",
@@ -3931,7 +3951,7 @@ class _TurboCueNet(torch.nn.Module):
         return self.sec_head(h_seq).transpose(1, 2), self.bnd_head(h_seq).squeeze(-1)
 
 _TURBO_NET_CACHE = {"loaded": False, "model": None, "classes": None}
-_TURBO_ONNX_CACHE = {"session": None, "failed": False}
+_TURBO_ONNX_CACHE = {"session": None, "failed": False, "classes": None, "features": None}
 
 
 def _turbo_model_path(filename):
@@ -3959,7 +3979,25 @@ def _get_turbo_onnx_session():
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
+        checkpoint_path = _turbo_model_path("turbo_cuenet.pt")
+        classes = ["trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro"]
+        if checkpoint_path:
+            try:
+                checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+                classes = list(checkpoint.get("classes", classes))
+            except (OSError, RuntimeError, ValueError):
+                pass
+        feature_count = int(session.get_inputs()[0].shape[1])
+        session.run(
+            None,
+            {
+                "features": np.zeros((1, feature_count, 8), dtype=np.float32),
+                "genre": np.zeros((1,), dtype=np.int64),
+            },
+        )
         _TURBO_ONNX_CACHE["session"] = session
+        _TURBO_ONNX_CACHE["classes"] = classes
+        _TURBO_ONNX_CACHE["features"] = feature_count
         return session
     except Exception as exc:
         _write_crash_log(f"Turbo ONNX CPU initialization failed; using PyTorch CPU: {exc}")
@@ -4003,9 +4041,15 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
         else None
     )
     dev = torch.device("cpu") if onnx_session is not None else _resolve_turbo_device(device)
-    mdl, classes = _get_turbo_cuenet(dev)
-    if mdl is None:
-        return None
+    mdl = None
+    if onnx_session is not None:
+        classes = list(_TURBO_ONNX_CACHE["classes"] or [
+            "trim", "intro", "verse", "buildup", "drop", "break", "chorus", "post", "outro",
+        ])
+    else:
+        mdl, classes = _get_turbo_cuenet(dev)
+        if mdl is None:
+            return None
     with torch.inference_mode():
         spec_dev = dev if str(dev) in ("cuda", "cpu") or str(dev).startswith("cuda") else torch.device("cpu")
         x = wav.mean(dim=0).to(spec_dev)
@@ -4014,7 +4058,11 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
             return _SimpleResult([_SimpleSeg(0.0, duration, "intro", confidence=0.50, confidence_source="model-low-duration")])
 
         hop = 1024
-        expected_features = int(getattr(mdl.stem[0], "in_channels", 70))
+        expected_features = int(
+            _TURBO_ONNX_CACHE["features"]
+            if onnx_session is not None
+            else getattr(mdl.stem[0], "in_channels", 70)
+        )
         auxiliary_features = 6
         n_mels = max(
             32,
@@ -4068,9 +4116,13 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
                 sec_logits = torch.from_numpy(sec_values)
                 bnd_logits = torch.from_numpy(bnd_values)
             except Exception as exc:
-                _write_crash_log(f"Turbo ONNX DirectML inference failed; retrying CPU: {exc}")
+                _write_crash_log(f"Turbo ONNX inference failed; retrying PyTorch CPU: {exc}")
+                fallback_model, fallback_classes = _get_turbo_cuenet("cpu")
+                if fallback_model is None:
+                    raise RuntimeError(f"Turbo ONNX and PyTorch fallback failed: {exc}") from exc
+                classes = list(fallback_classes)
                 genre_id = torch.tensor([genre_index], dtype=torch.long)
-                sec_logits, bnd_logits = mdl(feats.cpu(), genre_id)
+                sec_logits, bnd_logits = fallback_model(feats.cpu(), genre_id)
         else:
             genre_id = torch.tensor([genre_index], dtype=torch.long, device=dev)
             try:
