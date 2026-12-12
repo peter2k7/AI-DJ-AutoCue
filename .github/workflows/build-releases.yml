@@ -26,9 +26,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
-        with:
-          ffmpeg-version: release
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          $ffmpeg = Get-Command ffmpeg.exe -ErrorAction Stop
+          Write-Host "FFmpeg installed: $($ffmpeg.Source)"
 
       - name: Install pinned Python dependencies (with DirectML support)
         run: |
