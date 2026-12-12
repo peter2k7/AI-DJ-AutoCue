@@ -27,21 +27,20 @@ C:\vdj-ai\Scripts\python.exe -m pip install --upgrade pip
 
 where nvidia-smi >nul 2>nul
 if %errorlevel% equ 0 (
-    echo   -^> NVIDIA GPU detected! Installing CUDA-accelerated PyTorch...
-    C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio --index-url https://pytorch.org
+    echo   -^> NVIDIA GPU detected! Installing pinned CUDA-accelerated PyTorch...
+    C:\vdj-ai\Scripts\python.exe -m pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu124
+    C:\vdj-ai\Scripts\python.exe -m pip install -r "%~dp0requirements-release-common.txt"
 ) else (
     echo   -^> Checking for AMD Radeon / Intel Arc GPU (DirectML) or CPU...
-pip install pyinstaller torch-directml
-pip install torchaudio onnxruntime-directml onnx onnxscript all-in-one-infer mutagen numpy scipy
-    C:\vdj-ai\Scripts\python.exe -m pip install torch torchaudio torch-directml onnxruntime-directml onnx onnxscript
+    C:\vdj-ai\Scripts\python.exe -m pip install -r "%~dp0requirements-release-windows.txt"
 )
-
-C:\vdj-ai\Scripts\python.exe -m pip install all-in-one-infer mutagen numpy scipy tkinterdnd2
 
 echo.
 echo [4/4] Copying app files to C:\vdj-ai...
 copy /Y "%~dp0gui_autocue.py" "C:\vdj-ai\gui_autocue.py" >nul
 copy /Y "%~dp0run.bat" "C:\vdj-ai\run.bat" >nul
+if not exist "C:\vdj-ai\assets" mkdir "C:\vdj-ai\assets"
+if exist "%~dp0assets\powered-by-ixoye.png" copy /Y "%~dp0assets\powered-by-ixoye.png" "C:\vdj-ai\assets\powered-by-ixoye.png" >nul
 if exist "%~dp0train_turbo_model.py" copy /Y "%~dp0train_turbo_model.py" "C:\vdj-ai\train_turbo_model.py" >nul
 if exist "%~dp0turbo_cuenet.pt" copy /Y "%~dp0turbo_cuenet.pt" "C:\vdj-ai\turbo_cuenet.pt" >nul
 

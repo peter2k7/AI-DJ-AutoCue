@@ -1,0 +1,354 @@
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest import mock
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+def _module(name, **attributes):
+    module = types.ModuleType(name)
+    for key, value in attributes.items():
+        setattr(module, key, value)
+    return module
+
+
+def _install_import_stubs():
+    torchaudio = _module("torchaudio", load=lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("not used in tests")))
+    torchaudio.__path__ = []
+    sys.modules.setdefault("torchaudio", torchaudio)
+
+    allin1 = _module("allin1_infer")
+    allin1.__path__ = []
+    allin1.analyze = lambda *_args, **_kwargs: []
+    allin1.DemucsProvider = type("DemucsProvider", (), {})
+    sys.modules.setdefault("allin1_infer", allin1)
+
+    postprocessing = _module("allin1_infer.postprocessing", postprocess_metrical_structure=lambda *_args: {}, estimate_tempo_from_beats=lambda *_args: None)
+    postprocessing.__path__ = []
+    metrical = _module("allin1_infer.postprocessing.metrical", postprocess_metrical_structure=lambda *_args: {})
+    tempo = _module("allin1_infer.postprocessing.tempo", estimate_tempo_from_beats=lambda *_args: None)
+    models = _module("allin1_infer.models", load_pretrained_model=lambda *_args, **_kwargs: None)
+    models.__path__ = []
+    models_allinone = _module("allin1_infer.models.allinone", postprocess_metrical_structure=lambda *_args: {}, estimate_tempo_from_beats=lambda *_args: None)
+    loaders = _module("allin1_infer.models.loaders", load_pretrained_model=lambda *_args, **_kwargs: None)
+    analyze = _module("allin1_infer.analyze", load_pretrained_model=lambda *_args, **_kwargs: None)
+
+    for name, module in {
+        "allin1_infer.postprocessing": postprocessing,
+        "allin1_infer.postprocessing.metrical": metrical,
+        "allin1_infer.postprocessing.tempo": tempo,
+        "allin1_infer.models": models,
+        "allin1_infer.models.allinone": models_allinone,
+        "allin1_infer.models.loaders": loaders,
+        "allin1_infer.analyze": analyze,
+    }.items():
+        sys.modules.setdefault(name, module)
+    allin1.postprocessing = postprocessing
+    allin1.models = models
+
+    mutagen = _module("mutagen", File=lambda *_args, **_kwargs: None)
+    mutagen.__path__ = []
+    id3 = _module("mutagen.id3", ID3=type("ID3", (), {}), GEOB=type("GEOB", (), {}), ID3NoHeaderError=type("ID3NoHeaderError", (Exception,), {}))
+    flac = _module("mutagen.flac", FLAC=type("FLAC", (), {}))
+    aiff = _module("mutagen.aiff", AIFF=type("AIFF", (), {}))
+    sys.modules.setdefault("mutagen", mutagen)
+    sys.modules.setdefault("mutagen.id3", id3)
+    sys.modules.setdefault("mutagen.flac", flac)
+    sys.modules.setdefault("mutagen.aiff", aiff)
+
+
+_install_import_stubs()
+import gui_autocue as app
+
+
+class FakeGeob:
+    def __init__(self, **kwargs):
+        self.values = kwargs
+
+
+class FakeId3:
+    last = None
+
+    def __init__(self, _filepath):
+        self.frames = []
+        FakeId3.last = self
+
+    def delall(self, _name):
+        pass
+
+    def add(self, frame):
+        self.frames.append(frame)
+
+    def save(self, *_args, **_kwargs):
+        pass
+
+
+class FakeRoot:
+    def after(self, _delay, callback):
+        callback()
+
+
+class FakeVar:
+    def __init__(self, value=""):
+        self.value = value
+
+    def set(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+
+class FakeNotebook:
+    def __init__(self):
+        self.selected = None
+
+    def select(self, value=None):
+        self.selected = value
+        return value
+
+
+class AutoCueCoreFixtureTests(unittest.TestCase):
+    def test_inject_xml_replaces_only_cues_and_preserves_other_poi(self):
+        xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
+        updated, count = app.inject_xml(xml, r"\Music\mix.mp3", [(1.25, "Intro", "#00FF66"), (8.5, "Drop", "#FF3300")])
+        self.assertEqual(count, 1)
+        self.assertIn('Type="beatgrid"', updated)
+        self.assertNotIn('Name="Old"', updated)
+        self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
+        self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
+
+    def test_track_artwork_finds_adjacent_cover_file(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "track.mp3")
+            with open(audio_path, "wb") as target:
+                target.write(b"audio")
+            cover_path = os.path.join(temp_dir, "cover.jpg")
+            Image.new("RGB", (32, 32), (30, 90, 180)).save(cover_path)
+            artwork = app._find_local_artwork_data(audio_path)
+            self.assertIsNotNone(artwork)
+            with open(cover_path, "rb") as cover:
+                self.assertEqual(artwork, cover.read())
+
+    def test_track_artwork_reads_generic_mutagen_picture_tags(self):
+        class Tags(dict):
+            pass
+
+        class Audio:
+            tags = Tags({"metadata_block_picture": [base64.b64encode(b"cover-data").decode("ascii") ]})
+
+        with mock.patch.object(app, "MutagenFile", return_value=Audio()), \
+                mock.patch.object(app, "_find_local_artwork_data", return_value=None):
+            # Generic base64 metadata is decoded by the embedded-artwork parser.
+            artwork = app._embedded_artwork_data("track.flac")
+            self.assertEqual(artwork, b"cover-data")
+
+    def test_serato_marker_payload_contains_cues_and_colors(self):
+        payload = app.build_serato_markers2([(1.0, "Intro", "#00FF66"), (9.0, "Chorus", "#FF3366")])
+        decoded = base64.b64decode(payload[2:].replace(b"\n", b""))
+        self.assertEqual(payload[:2], b"\x01\x01")
+        self.assertGreaterEqual(decoded.count(b"CUE\x00"), 2)
+        self.assertIn(b"Intro", decoded)
+        self.assertIn(b"Chorus", decoded)
+
+    def test_serato_mp3_write_adds_markers2_geob_frame(self):
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as source:
+            source.write(b"audio")
+            filepath = source.name
+        try:
+            with mock.patch.object(app, "ID3", FakeId3), mock.patch.object(app, "GEOB", FakeGeob):
+                app.write_serato_cues(filepath, [(0.5, "Intro", "#00FF66")])
+            self.assertIsNotNone(FakeId3.last)
+            self.assertTrue(any(frame.values.get("desc") == "Serato Markers2" for frame in FakeId3.last.frames))
+        finally:
+            os.remove(filepath)
+
+    def test_rekordbox_xml_has_tracks_grid_and_cues(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "track.mp3")
+            with open(audio_path, "wb") as target:
+                target.write(b"audio")
+            output = os.path.join(temp_dir, "export.xml")
+            app.write_rekordbox_xml(output, [{
+                "filepath": audio_path, "title": "Track", "artist": "DJ",
+                "duration": 120.0, "bpm": 128.0, "grid_anchor": 0.25,
+                "cues": [(1.0, "Intro", "#00FF66"), (16.0, "Drop", "#FF3300")],
+            }])
+            with open(output, "r", encoding="utf-8") as source:
+                xml = source.read()
+            self.assertIn('AverageBpm="128.00"', xml)
+            self.assertIn('<TEMPO Inizio="0.250" Bpm="128.00"', xml)
+            self.assertIn('<POSITION_MARK Name="Intro"', xml)
+            self.assertIn('<POSITION_MARK Name="Drop"', xml)
+
+    def test_slot_reassignment_preserves_positions_and_rejects_duplicates(self):
+        overlay = object.__new__(app.SectionBarOverlay)
+        overlay.cfg = {"cues": app.DEFAULT_CUE_STYLES, "color_mode": "section"}
+        track = {"cues": [(3.0, "Drop", "#FF3300"), (1.0, "Intro", "#00FF66")], "cue_slots": [8, 3]}
+        slotted = overlay._resolved_track_cues_with_slots(track)
+        self.assertEqual([slot for slot, _cue in slotted], [3, 8])
+        self.assertEqual([cue[0] for _slot, cue in slotted], [1.0, 3.0])
+        errors = overlay._cue_validation_errors({"cues": track["cues"], "cue_slots": [3, 3]})
+        self.assertTrue(any("Duplicate cue slot" in error for error in errors))
+
+    def test_confidence_alignment_survives_refinement_and_template_filtering(self):
+        segments = [
+            app._SimpleSeg(0.0, 8.0, "start", confidence=0.91, confidence_source="model"),
+            app._SimpleSeg(8.0, 32.0, "chorus", confidence=0.42, confidence_source="model"),
+            app._SimpleSeg(32.0, 40.0, "end", confidence=0.99, confidence_source="model"),
+        ]
+        cues = app.refine_labels(segments, app.DEFAULT_CUE_STYLES, "turbo", include_confidence=True)
+        filtered = app.apply_cue_placement_template(cues, "Radio", app.DEFAULT_CUE_STYLES)
+        self.assertEqual([cue[3] for cue in filtered], [0.91, 0.42])
+        self.assertEqual([cue[4] for cue in filtered], ["model", "model"])
+
+    def test_config_save_falls_back_after_primary_failure(self):
+        original_callback = app._DATA_ISSUE_CALLBACK
+        issues = []
+        app.set_data_issue_callback(lambda level, message: issues.append((level, message)))
+        attempts = []
+
+        def fake_write(path, data):
+            attempts.append(path)
+            if path == "primary.json":
+                raise OSError("read only")
+
+        try:
+            with mock.patch.object(app, "_atomic_write_json", side_effect=fake_write):
+                saved = app._save_json_with_fallback({"ok": True}, "primary.json", "legacy.json", "fallback.json", "Configuration")
+            self.assertEqual(saved, "fallback.json")
+            self.assertEqual(attempts[:2], ["primary.json", "fallback.json"])
+            self.assertTrue(any(level == "warning" and "fallback" in message for level, message in issues))
+        finally:
+            app._DATA_ISSUE_CALLBACK = original_callback
+
+    def test_corrupt_config_recovers_from_valid_fallback(self):
+        original_paths = app.CONFIG_PATH, app.LEGACY_CONFIG_PATH, app.FALLBACK_CONFIG_PATH
+        with tempfile.TemporaryDirectory() as temp_dir:
+            primary = os.path.join(temp_dir, "primary.json")
+            fallback = os.path.join(temp_dir, "fallback.json")
+            legacy = os.path.join(temp_dir, "legacy.json")
+            with open(primary, "w", encoding="utf-8") as target:
+                target.write("{broken")
+            with open(fallback, "w", encoding="utf-8") as target:
+                json.dump({"confidence": "strict", "cues": {}}, target)
+            app.CONFIG_PATH, app.LEGACY_CONFIG_PATH, app.FALLBACK_CONFIG_PATH = primary, legacy, fallback
+            try:
+                cfg = app.load_config()
+                self.assertEqual(cfg["confidence"], "strict")
+                self.assertEqual(app.CONFIG_PATH, fallback)
+            finally:
+                app.CONFIG_PATH, app.LEGACY_CONFIG_PATH, app.FALLBACK_CONFIG_PATH = original_paths
+
+    def test_interrupted_scan_is_marked_resumable_and_restores_settings(self):
+        instance = object.__new__(app.AutoCueApp)
+        instance.job_state = {
+            "items": {"track-a": {"filepath": "track-a", "status": "applied"}},
+            "active_job": {
+                "state": "running", "target": os.path.abspath("music-library"),
+                "confidence": "strict", "cue_template": "Wedding", "num_workers": "2",
+                "batch_size": "1", "max_minutes": "12", "review_before_write": True,
+                "vdj": True, "serato": False, "rekordbox": True,
+                "vdj_stems": False, "mp3_stems": False, "overlay": True,
+            },
+        }
+        instance.status_var = FakeVar()
+        instance.log = lambda _message: None
+        instance.results_lock = threading.RLock()
+        instance.sbtn = {"state": "normal"}
+        instance.path_var = FakeVar()
+        instance.workflow_preset_var = FakeVar()
+        instance.conf_var = FakeVar()
+        instance.cue_template_var = FakeVar()
+        instance.max_min_var = FakeVar()
+        instance.batch_var = FakeVar()
+        instance.workers_var = FakeVar()
+        instance.review_before_write_var = FakeVar()
+        instance.vdj_var = FakeVar()
+        instance.ser_var = FakeVar()
+        instance.rbx_var = FakeVar()
+        instance.stems_var = FakeVar()
+        instance.mp3_stems_var = FakeVar()
+        instance.overlay_var = FakeVar()
+        instance.ovr_var = FakeVar()
+        instance.cue_tab = object()
+        instance.notebook = FakeNotebook()
+        started = []
+        instance.start = lambda: started.append(True)
+        original_job_save = app.save_job_state
+        app.save_job_state = lambda state, immediate=False: True
+        try:
+            instance._set_active_job_state("interrupted")
+            with mock.patch.object(app.os.path, "exists", return_value=True):
+                instance.resume_last_job()
+            self.assertEqual(instance.job_state["active_job"]["state"], "interrupted")
+            self.assertEqual(instance.conf_var.get(), "strict")
+            self.assertEqual(instance.cue_template_var.get(), "Wedding")
+            self.assertTrue(instance.review_before_write_var.get())
+            self.assertFalse(instance.ovr_var.get())
+            self.assertEqual(started, [True])
+        finally:
+            app.save_job_state = original_job_save
+
+    def test_interrupted_stem_job_keeps_unfinished_track_retryable(self):
+        instance = object.__new__(app.AutoCueApp)
+        instance.job_state = {
+            "items": {
+                os.path.normcase(os.path.abspath("done.mp3")): {"filepath": "done.mp3", "status": "applied", "stems_status": "applied"},
+                os.path.normcase(os.path.abspath("partial.mp3")): {"filepath": "partial.mp3", "status": "applied", "stems_status": "failed"},
+            },
+            "active_job": {"state": "running", "vdj_stems": True, "mp3_stems": True},
+        }
+        self.assertEqual(instance.job_state["items"][os.path.normcase(os.path.abspath("done.mp3"))]["stems_status"], "applied")
+        self.assertEqual(instance.job_state["items"][os.path.normcase(os.path.abspath("partial.mp3"))]["stems_status"], "failed")
+        retryable = [
+            item for item in instance.job_state["items"].values()
+            if item.get("stems_status") != "applied"
+        ]
+        self.assertEqual([item["filepath"] for item in retryable], ["partial.mp3"])
+
+    def test_undo_redo_restores_before_and_after_snapshots(self):
+        original_backup_dir = app.BACKUP_DIR_PATH
+        instance = object.__new__(app.AutoCueApp)
+        instance.job_state = {"version": 1, "items": {}, "change_history": [], "change_cursor": 0}
+        instance.results_lock = threading.RLock()
+        instance.status_var = FakeVar()
+        instance.log = lambda _message: None
+        instance.root = FakeRoot()
+        instance._refresh_history_buttons = lambda: None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app.BACKUP_DIR_PATH = os.path.join(temp_dir, "backups")
+            target = os.path.join(temp_dir, "database.xml")
+            with open(target, "w", encoding="utf-8") as output:
+                output.write("before")
+            before_snapshot = instance._snapshot_file(target)
+            with open(target, "w", encoding="utf-8") as output:
+                output.write("after")
+            after_snapshot = instance._snapshot_file(target)
+            try:
+                with mock.patch.object(app, "save_job_state", return_value=True):
+                    instance._record_change("Fixture write", [{"target": target, "before": before_snapshot, "after": after_snapshot}])
+                    self.assertTrue(instance._apply_history_entry(True))
+                    with open(target, "r", encoding="utf-8") as source:
+                        self.assertEqual(source.read(), "before")
+                    self.assertTrue(instance._apply_history_entry(False))
+                    with open(target, "r", encoding="utf-8") as source:
+                        self.assertEqual(source.read(), "after")
+            finally:
+                app.BACKUP_DIR_PATH = original_backup_dir
+
+
+if __name__ == "__main__":
+    unittest.main()

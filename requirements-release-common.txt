@@ -1,0 +1,14 @@
+# Shared pinned dependencies for reproducible AI-DJ-AutoCue builds.
+torch==2.4.1
+torchaudio==2.4.1
+numpy==2.1.3
+scipy==1.14.1
+all-in-one-infer==3.1.0
+demucs-infer==4.4.0
+mutagen==1.48.1
+tkinterdnd2==0.7.0
+customtkinter==5.2.2
+darkdetect==0.8.0
+onnx==1.23.2
+onnxscript==0.7.2
+pyinstaller==6.22.3

@@ -1,0 +1,22 @@
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Visual Studio and editor state
+.vs/
+*.suo
+*.user
+
+# Sensitive or local runtime data
+*.json
+*.pth
+*.pkl
+*.ckpt
+*.safetensors
+
+# Generated local data
+ai_autocue_backups/
+job_state.json

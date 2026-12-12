@@ -1,0 +1,4 @@
+-r requirements-release-common.txt
+torch-directml==0.2.5.dev240914
+torchvision==0.19.1
+onnxruntime-directml==1.24.4
