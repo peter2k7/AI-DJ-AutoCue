@@ -4,20 +4,6 @@
 ![cue generator first](docs/images/cue-generator%20first.png)
 
 
-Automatically analyzes your music using AI music structure detection and places color-coded, beatgrid-aligned DJ cue points:
-- **Trim** (White)
-- **Intro** (Green)
-- **Verse** (Blue)
-- **Groove** (Teal)
-- **Buildup** (Orange)
-- **Drop** (Red)
-- **Break** (Purple)
-- **Breakdown** (Fuschia)
-- **Chorus** (Pink)
-- **Post** (Light Pink)
-- **Outro** (Cyan)
-- or customize colors and labels see Rekordbox support snapshot below
-
 ## How AI DJ Auto-Cue Works
 
 AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an AI structure model or the faster TurboCueNet/spectral engine, and detects major song sections and DJ-friendly transitions. It aligns the generated cues to the track tempo and beatgrid, checks cue quality and confidence, and lets you review or edit the results in the Cue Editor before saving. Finally, it writes the cues to VirtualDJ, embeds them in Serato-compatible audio tags, exports a rekordbox XML library, or generates DJ stems; it also includes stem mixing, transition analysis, library watching, training, playback, undo/redo, and diagnostics tools.
