@@ -37,10 +37,11 @@ jobs:
           "FFMPEG_REAL_PATH=$($ffmpeg.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "FFPROBE_REAL_PATH=$($ffprobe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Install pinned Python dependencies (with DirectML support)
+      - name: Install pinned Python dependencies (with CUDA support)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-release-windows.txt
+          python -m pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu124
+          python -m pip install -r requirements-release-common.txt
 
       - name: Run fixture tests
         shell: pwsh
@@ -76,9 +77,7 @@ jobs:
             --collect-all "allin1_infer" `
             --collect-all "demucs_infer" `
             --collect-all "torch" `
-            --collect-all "torchvision" `
             --collect-all "torchaudio" `
-            --collect-all "torch_directml" `
             --collect-all "onnxruntime" `
             --collect-all "onnx" `
             --collect-all "onnxscript" `
@@ -148,7 +147,6 @@ jobs:
             --collect-all "allin1_infer" \
             --collect-all "demucs_infer" \
             --collect-all "torch" \
-            --collect-all "torchvision" \
             --collect-all "torchaudio" \
             --collect-all "julius" \
             --collect-all "hydra" \
