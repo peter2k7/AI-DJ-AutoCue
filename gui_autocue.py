@@ -15331,7 +15331,10 @@ class AutoCueApp:
             gpu_detail = "Apple MPS available"
             gpu_status = "PASS"
         else:
-            gpu_detail = f"No GPU backend active · using {COMPUTE_LABEL}"
+            if getattr(sys, "frozen", False) and os.name == "nt":
+                gpu_detail = f"Compact standalone build uses {COMPUTE_LABEL}; install.bat/run.bat uses NVIDIA CUDA when available"
+            else:
+                gpu_detail = f"No GPU backend active · using {COMPUTE_LABEL}"
             gpu_status = "WARN"
         results.append({"check": "Compute / GPU", "status": gpu_status, "details": gpu_detail})
 
