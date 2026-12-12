@@ -337,6 +337,7 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             with open(target, "w", encoding="utf-8") as output:
                 output.write("after")
             after_snapshot = instance._snapshot_file(target)
+            self.assertNotEqual(before_snapshot, after_snapshot)
             try:
                 with mock.patch.object(app, "save_job_state", return_value=True):
                     instance._record_change("Fixture write", [{"target": target, "before": before_snapshot, "after": after_snapshot}])

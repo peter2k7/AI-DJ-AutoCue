@@ -14851,7 +14851,12 @@ class AutoCueApp:
         for index, directory in enumerate(directories):
             try:
                 os.makedirs(directory, exist_ok=True)
-                snapshot = os.path.join(directory, f"{time.time_ns()}_{os.getpid()}_{safe_name}")
+                file_descriptor, snapshot = tempfile.mkstemp(
+                    prefix="autocue-",
+                    suffix=f"-{safe_name}",
+                    dir=directory,
+                )
+                os.close(file_descriptor)
                 shutil.copy2(filepath, snapshot)
                 BACKUP_DIR_PATH = directory
                 if index > 0:
