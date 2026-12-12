@@ -293,4 +293,6 @@ python -m unittest discover -s tests -v
 
 It covers VirtualDJ XML replacement, Serato marker writes, rekordbox XML, slot ordering/duplicates, confidence alignment, config fallback/recovery, interrupted cue-scan resume, unfinished long stem-batch retry, and undo/redo snapshots.
 
-Would love feedback
+Would love feedback from the community on how to improve the workflow, add new features, or enhance the AI models. Please open issues or pull requests on GitHub for any suggestions or contributions!
+
+Merry Christmas and Happy New Year to all DJs, producers, and music lovers!
