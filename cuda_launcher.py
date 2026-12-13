@@ -15,23 +15,46 @@ def bundle_directory():
 
 
 def show_error(message):
-    ctypes.windll.user32.MessageBoxW(0, message, "AI DJ Auto-Cue CUDA Launcher", 0x10)
+    ctypes.windll.user32.MessageBoxW(0, message, "AI DJ Auto-Cue Accelerated Launcher", 0x10)
 
 
-def cuda_runtime_ready():
+def has_nvidia_gpu():
+    candidates = [shutil.which("nvidia-smi"), r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"]
+    return any(candidate and os.path.isfile(candidate) for candidate in candidates)
+
+
+def runtime_backend():
     if not os.path.isfile(RUNTIME_PYTHON):
-        return False
+        return "none"
     completed = subprocess.run(
         [
             RUNTIME_PYTHON,
             "-c",
-            "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)",
+            (
+                "import sys,torch; "
+                "backend='cuda' if torch.cuda.is_available() else 'cpu'; "
+                "dml=None; "
+                "\ntry:\n import torch_directml; dml=torch_directml.device()\nexcept Exception: pass\n"
+                "sys.stdout.write('directml' if dml is not None else backend)"
+            ),
         ],
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    return completed.returncode == 0
+    if completed.returncode != 0:
+        return "none"
+    backend = completed.stdout.strip().casefold()
+    return backend if backend in ("cuda", "directml", "cpu") else "none"
+
+
+def runtime_is_suitable(backend):
+    if backend == "cuda":
+        return True
+    if has_nvidia_gpu():
+        return False
+    return backend in ("directml", "cpu")
 
 
 def install_runtime(source_directory):
@@ -40,13 +63,22 @@ def install_runtime(source_directory):
         raise FileNotFoundError("Bundled install.bat is missing")
     environment = os.environ.copy()
     environment["AUTOCUE_INSTALLER_NO_PAUSE"] = "1"
-    completed = subprocess.run(
-        ["cmd.exe", "/d", "/c", installer],
-        cwd=source_directory,
-        env=environment,
-    )
+    log_directory = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AI-DJ-AutoCue")
+    os.makedirs(log_directory, exist_ok=True)
+    log_path = os.path.join(log_directory, "runtime-install.log")
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log_file:
+        completed = subprocess.run(
+            ["cmd.exe", "/d", "/c", installer],
+            cwd=source_directory,
+            env=environment,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
     if completed.returncode != 0:
-        raise RuntimeError(f"CUDA runtime installation failed with exit code {completed.returncode}")
+        raise RuntimeError(
+            f"Accelerated runtime installation failed with exit code {completed.returncode}. "
+            f"See {log_path}"
+        )
 
 
 def copy_current_app(source_directory):
@@ -64,10 +96,17 @@ def copy_current_app(source_directory):
 def main():
     source_directory = bundle_directory()
     try:
-        if not cuda_runtime_ready():
-            install_runtime(source_directory)
-        if not cuda_runtime_ready():
-            raise RuntimeError("The CUDA runtime did not become available after installation")
+        backend = runtime_backend()
+        if not runtime_is_suitable(backend):
+            try:
+                install_runtime(source_directory)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                backend = runtime_backend()
+                if backend == "none":
+                    raise
+            backend = runtime_backend()
+        if backend == "none":
+            raise RuntimeError("No usable PyTorch runtime became available after installation")
         copy_current_app(source_directory)
         subprocess.Popen(
             [RUNTIME_PYTHONW, os.path.join(RUNTIME_DIRECTORY, "gui_autocue.py")],

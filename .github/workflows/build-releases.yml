@@ -280,8 +280,8 @@ jobs:
           name: AI-DJ-AutoCue-macOS-arm64
           path: AI-DJ-AutoCue-macOS-arm64.zip
 
-  build-windows-cuda-launcher:
-    name: Build Windows CUDA Bootstrap (.exe)
+  build-windows-accelerated-launcher:
+    name: Build Windows Accelerated Bootstrap (.exe)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -305,7 +305,7 @@ jobs:
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
           $cuenetOnnxArg = if (Test-Path "turbo_cuenet.onnx") { "--add-data=turbo_cuenet.onnx;." } else { "" }
           pyinstaller --noconfirm --clean --windowed --onefile `
-            --name "AI-DJ-AutoCue-Windows-CUDA" `
+            --name "AI-DJ-AutoCue-Windows-Accelerated" `
             --add-data "install.bat;." `
             --add-data "run.bat;." `
             --add-data "gui_autocue.py;." `
@@ -316,15 +316,15 @@ jobs:
             $cuenetArg `
             $cuenetOnnxArg `
             cuda_launcher.py
-          if ((Get-Item "dist\AI-DJ-AutoCue-Windows-CUDA.exe").Length -gt 50MB) {
-            throw "CUDA bootstrap EXE unexpectedly exceeds 50 MB"
+          if ((Get-Item "dist\AI-DJ-AutoCue-Windows-Accelerated.exe").Length -gt 50MB) {
+            throw "Accelerated bootstrap EXE unexpectedly exceeds 50 MB"
           }
 
-      - name: Upload CUDA bootstrap artifact
+      - name: Upload accelerated bootstrap artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AI-DJ-AutoCue-Windows-CUDA
-          path: dist/AI-DJ-AutoCue-Windows-CUDA.exe
+          name: AI-DJ-AutoCue-Windows-Accelerated
+          path: dist/AI-DJ-AutoCue-Windows-Accelerated.exe
 
   package-windows-cuda-source:
     name: Package Windows CUDA Source Installer
@@ -357,7 +357,7 @@ jobs:
 
   publish-release:
     name: Attach Binaries to GitHub Release
-    needs: [build-windows-compact, build-windows-gpu, build-windows-cuda-launcher, build-macos, package-windows-cuda-source]
+    needs: [build-windows-compact, build-windows-gpu, build-windows-accelerated-launcher, build-macos, package-windows-cuda-source]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -378,7 +378,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            AI-DJ-AutoCue-Windows-CUDA.exe
+            AI-DJ-AutoCue-Windows-Accelerated.exe
             AI-DJ-AutoCue-Windows-x64-Compact.zip
             AI-DJ-AutoCue-Windows-GPU-Standalone.zip
             AI-DJ-AutoCue-Windows-CUDA-Source.7z

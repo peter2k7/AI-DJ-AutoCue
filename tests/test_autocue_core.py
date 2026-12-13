@@ -118,6 +118,21 @@ class FakeNotebook:
 
 
 class AutoCueCoreFixtureTests(unittest.TestCase):
+    def test_accelerated_launcher_accepts_directml_without_nvidia(self):
+        import cuda_launcher
+
+        with mock.patch.object(cuda_launcher, "has_nvidia_gpu", return_value=False):
+            self.assertTrue(cuda_launcher.runtime_is_suitable("directml"))
+            self.assertTrue(cuda_launcher.runtime_is_suitable("cpu"))
+            self.assertFalse(cuda_launcher.runtime_is_suitable("none"))
+
+    def test_accelerated_launcher_prefers_cuda_on_nvidia(self):
+        import cuda_launcher
+
+        with mock.patch.object(cuda_launcher, "has_nvidia_gpu", return_value=True):
+            self.assertTrue(cuda_launcher.runtime_is_suitable("cuda"))
+            self.assertFalse(cuda_launcher.runtime_is_suitable("directml"))
+
     def test_inject_xml_replaces_only_cues_and_preserves_other_poi(self):
         xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
         updated, count = app.inject_xml(xml, r"\Music\mix.mp3", [(1.25, "Intro", "#00FF66"), (8.5, "Drop", "#FF3300")])
