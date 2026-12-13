@@ -3470,7 +3470,7 @@ def _get_demucs_stem_model(device="cuda"):
     from demucs_infer.pretrained import get_model
     mdl = get_model("htdemucs")
     mdl.eval()
-    if IS_DIRECTML:
+    if IS_DIRECTML or str(dev).casefold() == "cpu":
         mdl._spec = types.MethodType(_safe_htdemucs_spec, mdl)
         mdl._ispec = types.MethodType(_safe_htdemucs_ispec, mdl)
         try:

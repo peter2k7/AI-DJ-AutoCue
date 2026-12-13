@@ -1,4 +1,4 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.0![logo](docs/images/logo.png)
+# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.4![logo](docs/images/logo.png)
 
 
 ![cue generator first](docs/images/cue-generator%20first.png)
