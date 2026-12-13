@@ -4122,12 +4122,16 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
                 genre_id = torch.tensor([genre_index], dtype=torch.long)
                 sec_logits, bnd_logits = fallback_model(feats.cpu(), genre_id)
         else:
-            genre_id = torch.tensor([genre_index], dtype=torch.long, device=dev)
             try:
-                sec_logits, bnd_logits = mdl(feats.to(dev), genre_id)
+                if IS_DIRECTML:
+                    sec_logits, bnd_logits = mdl(feats.to(dev))
+                else:
+                    genre_id = torch.tensor([genre_index], dtype=torch.long, device=dev)
+                    sec_logits, bnd_logits = mdl(feats.to(dev), genre_id)
             except Exception:
                 mdl = mdl.to("cpu")
-                sec_logits, bnd_logits = mdl(feats.cpu(), genre_id.cpu())
+                genre_id = torch.tensor([genre_index], dtype=torch.long)
+                sec_logits, bnd_logits = mdl(feats.cpu(), genre_id)
 
         sec_probs = torch.softmax(sec_logits.squeeze(0), dim=0).cpu().numpy()
         bnd_probs = torch.sigmoid(bnd_logits.squeeze(0)).cpu().numpy()
