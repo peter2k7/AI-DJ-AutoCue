@@ -9,7 +9,8 @@
 AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an AI structure model or the faster TurboCueNet/spectral engine, and detects major song sections and DJ-friendly transitions. It aligns the generated cues to the track tempo and beatgrid, checks cue quality and confidence, and lets you review or edit the results in the Cue Editor before saving. Finally, it writes the cues to VirtualDJ, embeds them in Serato-compatible audio tags, exports a rekordbox XML library, or generates DJ stems; it also includes stem mixing, transition analysis, library watching, training, playback, undo/redo, and diagnostics tools.
 
 ## Downloads and Installation Modes
-  **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**
+  **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**  
+  **[Download the v2.0.6 illustrated PDF User Manual](AI-DJ-AutoCue-User-Manual-v2.0.6.pdf)**
   - **Windows Accelerated bootstrap (recommended):** Download `AI-DJ-AutoCue-Windows-Accelerated.exe` and run it. On NVIDIA it installs or reuses CUDA; on AMD/Intel it installs or reuses DirectML. First launch creates `C:\vdj-ai` and downloads Python 3.12, PyTorch/accelerator packages, FFmpeg, mpv, and the remaining dependencies (roughly **4 GB**). Later launches reuse the healthy runtime and only refresh the bundled app/model files.
   - **Windows NVIDIA CUDA source:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.7z`, extract it with 7-Zip, run `install.bat` once, then launch with `run.bat` if you prefer the original manual setup.
   - **Windows GPU standalone:** Download `AI-DJ-AutoCue-Windows-GPU-Standalone.zip`, extract it, and run `AI-DJ-AutoCue-GPU.exe`. This self-contained build uses the DirectML Turbo GPU path and does not require Python.
