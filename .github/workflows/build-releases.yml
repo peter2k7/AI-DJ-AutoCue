@@ -280,6 +280,54 @@ jobs:
           name: AI-DJ-AutoCue-macOS-arm64
           path: AI-DJ-AutoCue-macOS-arm64.zip
 
+  build-windows-cuda-launcher:
+    name: Build Windows CUDA Bootstrap (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller==6.22.3
+
+      - name: Validate launcher and fixtures
+        shell: pwsh
+        run: |
+          python -m py_compile cuda_launcher.py
+          python -m unittest discover -s tests -v
+
+      - name: Build CUDA bootstrap executable
+        shell: pwsh
+        run: |
+          $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
+          $cuenetOnnxArg = if (Test-Path "turbo_cuenet.onnx") { "--add-data=turbo_cuenet.onnx;." } else { "" }
+          pyinstaller --noconfirm --clean --windowed --onefile `
+            --name "AI-DJ-AutoCue-Windows-CUDA" `
+            --add-data "install.bat;." `
+            --add-data "run.bat;." `
+            --add-data "gui_autocue.py;." `
+            --add-data "train_turbo_model.py;." `
+            --add-data "requirements-release-common.txt;." `
+            --add-data "requirements-release-windows.txt;." `
+            --add-data "assets\powered-by-ixoye.png;assets" `
+            $cuenetArg `
+            $cuenetOnnxArg `
+            cuda_launcher.py
+          if ((Get-Item "dist\AI-DJ-AutoCue-Windows-CUDA.exe").Length -gt 50MB) {
+            throw "CUDA bootstrap EXE unexpectedly exceeds 50 MB"
+          }
+
+      - name: Upload CUDA bootstrap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-AutoCue-Windows-CUDA
+          path: dist/AI-DJ-AutoCue-Windows-CUDA.exe
+
   package-windows-cuda-source:
     name: Package Windows CUDA Source Installer
     runs-on: windows-latest
@@ -293,7 +341,7 @@ jobs:
           $stage = Join-Path $PWD "AI-DJ-AutoCue-Windows-CUDA-Source"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           @(
-            "gui_autocue.py", "train_turbo_model.py", "run.bat", "install.bat",
+            "cuda_launcher.py", "gui_autocue.py", "train_turbo_model.py", "run.bat", "install.bat",
             "README.md", "requirements-release-common.txt",
             "requirements-release-windows.txt", "requirements-release-macos.txt",
             "turbo_cuenet.pt"
@@ -311,7 +359,7 @@ jobs:
 
   publish-release:
     name: Attach Binaries to GitHub Release
-    needs: [build-windows-compact, build-windows-gpu, build-macos, package-windows-cuda-source]
+    needs: [build-windows-compact, build-windows-gpu, build-windows-cuda-launcher, build-macos, package-windows-cuda-source]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -332,6 +380,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            AI-DJ-AutoCue-Windows-CUDA.exe
             AI-DJ-AutoCue-Windows-x64-Compact.zip
             AI-DJ-AutoCue-Windows-GPU-Standalone.zip
             AI-DJ-AutoCue-Windows-CUDA-Source.7z

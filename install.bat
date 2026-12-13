@@ -5,11 +5,16 @@ echo   AI DJ Auto-Cue - One-Click Windows Setup
 echo ============================================
 echo.
 
-where python >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [ERROR] Python is not installed!
-    echo Please install Python 3.10 - 3.13 from python.org and check "Add Python to PATH".
-    pause
+set "PYTHON312=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not exist "%PYTHON312%" set "PYTHON312=%ProgramFiles%\Python312\python.exe"
+if not exist "%PYTHON312%" (
+    echo Installing Python 3.12...
+    winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
+)
+if not exist "%PYTHON312%" (
+    echo [ERROR] Python 3.12 could not be installed automatically.
+    echo Install Python 3.12 from python.org, then run install.bat again.
+    if not defined AUTOCUE_INSTALLER_NO_PAUSE pause
     exit /b 1
 )
 
@@ -18,8 +23,8 @@ winget install --id Gyan.FFmpeg -e --accept-package-agreements --accept-source-a
 winget install --id shinchiro.mpv -e --accept-package-agreements --accept-source-agreements
 
 echo.
-echo [2/4] Creating short virtual environment at C:\vdj-ai...
-python -m venv C:\vdj-ai
+echo [2/4] Creating clean Python 3.12 environment at C:\vdj-ai...
+"%PYTHON312%" -m venv --clear C:\vdj-ai
 
 echo.
 echo [3/4] Detecting GPU (NVIDIA CUDA / AMD Radeon / Intel Arc) and installing AI packages...
@@ -47,10 +52,11 @@ if not exist "C:\vdj-ai\assets" mkdir "C:\vdj-ai\assets"
 if exist "%~dp0assets\powered-by-ixoye.png" copy /Y "%~dp0assets\powered-by-ixoye.png" "C:\vdj-ai\assets\powered-by-ixoye.png" >nul
 if exist "%~dp0train_turbo_model.py" copy /Y "%~dp0train_turbo_model.py" "C:\vdj-ai\train_turbo_model.py" >nul
 if exist "%~dp0turbo_cuenet.pt" copy /Y "%~dp0turbo_cuenet.pt" "C:\vdj-ai\turbo_cuenet.pt" >nul
+if exist "%~dp0turbo_cuenet.onnx" copy /Y "%~dp0turbo_cuenet.onnx" "C:\vdj-ai\turbo_cuenet.onnx" >nul
 
 echo.
 echo ============================================
 echo   Installation Complete!
 echo   Double-click run.bat anytime to launch.
 echo ============================================
-pause
+if not defined AUTOCUE_INSTALLER_NO_PAUSE pause

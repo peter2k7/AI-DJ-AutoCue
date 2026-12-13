@@ -1,4 +1,4 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.4![logo](docs/images/logo.png)
+# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.5![logo](docs/images/logo.png)
 
 
 ![cue generator first](docs/images/cue-generator%20first.png)
@@ -10,13 +10,14 @@ AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an A
 
 ## Downloads and Installation Modes
   **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**
-  - **Windows NVIDIA CUDA installer:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.7z`, extract it with 7-Zip, run `install.bat` once, then launch with `run.bat`. The 7z is small because it is an installer: first installation creates `C:\vdj-ai` and downloads PyTorch/CUDA, FFmpeg, mpv, and the other dependencies. Expect roughly **4 GB of installed data** and a Python/internet-assisted first setup. This is the fastest NVIDIA path.
-  - **Windows GPU standalone:** Download `AI-DJ-AutoCue-Windows-GPU-Standalone.zip`, extract it, and run `AI-DJ-AutoCue-GPU.exe`. This self-contained build restores the v1.9.1 `torch-directml` Turbo GPU path and does not require Python.
+  - **Windows NVIDIA CUDA bootstrap (recommended):** Download `AI-DJ-AutoCue-Windows-CUDA.exe` and run it. On first launch it installs a clean Python 3.12 + CUDA environment into `C:\vdj-ai`, downloads PyTorch/CUDA, FFmpeg, mpv, and the remaining dependencies, and then launches the app. Expect roughly **4 GB of installed data**. Later launches reuse `C:\vdj-ai` and only refresh the bundled app/model files before starting the fastest NVIDIA path.
+  - **Windows NVIDIA CUDA source:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.7z`, extract it with 7-Zip, run `install.bat` once, then launch with `run.bat` if you prefer the original manual setup.
+  - **Windows GPU standalone:** Download `AI-DJ-AutoCue-Windows-GPU-Standalone.zip`, extract it, and run `AI-DJ-AutoCue-GPU.exe`. This self-contained build uses the DirectML Turbo GPU path and does not require Python.
   - **Windows compact standalone:** Download `AI-DJ-AutoCue-Windows-x64-Compact.zip` and run `AI-DJ-AutoCue-Compact.exe`. It uses the compact ONNX/CPU Turbo path and is intended for the smallest download.
   - **macOS (Apple Silicon):** Download `AI-DJ-AutoCue-macOS-arm64.zip`, unzip it, and open `AI-DJ-AutoCue.app` *(if Gatekeeper prompts, right-click -> **Open -> Open**)*.
 
 > **Choose one Windows mode:**
-> - **CUDA installer (`run.bat`):** fastest NVIDIA Turbo performance; installs the CUDA 12.4 runtime and Python packages into `C:\vdj-ai`, totaling roughly 4 GB.
+> - **CUDA bootstrap EXE / installer (`run.bat`):** fastest NVIDIA Turbo and stem performance; installs and reuses the CUDA 12.4 runtime and Python packages in `C:\vdj-ai`, totaling roughly 4 GB.
 > - **GPU standalone EXE:** no Python setup; restores `torch-directml` Turbo inference and reports the detected GPU.
 > - **Compact EXE:** no Python or CUDA setup; smallest download, with Turbo using the optimized CPU/ONNX path.
 > - Shipping the CUDA runtime inside the standalone EXE/ZIP would make that release multi-gigabyte.

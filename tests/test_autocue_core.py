@@ -127,6 +127,37 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
 
+    def test_safe_stem_fft_patches_bag_of_models_children(self):
+        class Child:
+            def _spec(self, _mix):
+                return None
+
+            def _ispec(self, _spectrum, _length=None, _scale=0):
+                return None
+
+        child = Child()
+        bag = types.SimpleNamespace(models=[child])
+        app._install_safe_stem_fft(bag)
+        self.assertIs(child._spec.__func__, app._safe_htdemucs_spec)
+        self.assertIs(child._ispec.__func__, app._safe_htdemucs_ispec)
+        self.assertIs(child._mask.__func__, app._safe_htdemucs_mask)
+
+    def test_numpy_safe_cac_mask_matches_torch_complex_view(self):
+        import torch
+
+        class Child:
+            cac = True
+            training = False
+            wiener_iters = 0
+            end_iters = 0
+
+        torch.manual_seed(11)
+        mask = torch.randn(1, 2, 4, 5, 7)
+        expected = mask.reshape(1, 2, 2, 2, 5, 7).permute(0, 1, 2, 4, 5, 3)
+        expected = torch.view_as_complex(expected.contiguous())
+        actual = app._safe_htdemucs_mask(Child(), torch.empty(1, 2, 5, 7), mask)
+        self.assertLess(float((actual - expected).abs().max()), 1e-7)
+
     def test_numpy_safe_stft_round_trips_torch_normalized_spectrogram(self):
         import torch
 

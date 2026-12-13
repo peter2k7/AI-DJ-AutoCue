@@ -3285,14 +3285,7 @@ class _HTDemucsCoreModule(torch.nn.Module):
         htd = self.htd
         x = mag
         B, C, Fq, T = x.shape
-        mean = x.mean(dim=(1, 2, 3), keepdim=True)
-        std = x.std(dim=(1, 2, 3), keepdim=True)
-        x = (x - mean) / (1e-5 + std)
-
         xt = mix
-        meant = xt.mean(dim=(1, 2), keepdim=True)
-        stdt = xt.std(dim=(1, 2), keepdim=True)
-        xt = (xt - meant) / (1e-5 + stdt)
 
         saved, saved_t, lengths, lengths_t = [], [], [], []
         for idx, encode in enumerate(htd.encoder):
@@ -3317,13 +3310,13 @@ class _HTDemucsCoreModule(torch.nn.Module):
                 b, c, f, t = x.shape
                 x = x.reshape(b, c, f * t)
                 x = htd.channel_upsampler(x)
-                x = x.reshape(b, c, f, t)
+                x = x.reshape(b, -1, f, t)
                 xt = htd.channel_upsampler_t(xt)
             x, xt = htd.crosstransformer(x, xt)
             if htd.bottom_channels:
-                x = x.reshape(b, c, f * t)
+                x = x.reshape(b, -1, f * t)
                 x = htd.channel_downsampler(x)
-                x = x.reshape(b, c, f, t)
+                x = x.reshape(b, -1, f, t)
                 xt = htd.channel_downsampler_t(xt)
 
         for idx, decode in enumerate(htd.decoder):
@@ -3341,8 +3334,8 @@ class _HTDemucsCoreModule(torch.nn.Module):
                     xt, _ = tdec(xt, skip, length_t)
 
         S = len(htd.sources)
-        x = x.view(B, S, -1, Fq, T) * std[:, None] + mean[:, None]
-        xt = xt.view(B, S, -1, mix.shape[-1]) * stdt[:, None] + meant[:, None]
+        x = x.view(B, S, -1, Fq, T)
+        xt = xt.view(B, S, -1, mix.shape[-1])
         return x, xt
 def _numpy_safe_spectro(x, n_fft=4096, hop_length=1024):
     samples = x.detach().cpu().float().numpy()
@@ -3407,6 +3400,75 @@ def _safe_htdemucs_ispec(model, spectrum, length=None, scale=0):
     return restored[..., padding:padding + length]
 
 
+def _safe_htdemucs_mask(model, spectrum, mask):
+    if model.cac:
+        values = mask.detach().cpu().float().numpy()
+        batch, sources, packed_channels, frequency, frames = values.shape
+        channels = packed_channels // 2
+        paired = values.reshape(batch, sources, channels, 2, frequency, frames).transpose(0, 1, 2, 4, 5, 3)
+        complex_values = paired[..., 0].astype(np.float32) + 1j * paired[..., 1].astype(np.float32)
+        return torch.from_numpy(complex_values)
+    if model.training:
+        return model._wiener(mask, spectrum, model.end_iters)
+    if model.wiener_iters < 0:
+        spectrum_expanded = spectrum[:, None]
+        return spectrum_expanded / (1e-8 + spectrum_expanded.abs()) * mask
+    return model._wiener(mask, spectrum, model.wiener_iters)
+
+
+def _install_safe_stem_fft(model):
+    children = list(getattr(model, "models", []) or [])
+    if children:
+        for child in children:
+            _install_safe_stem_fft(child)
+        return
+    if hasattr(model, "_spec") and hasattr(model, "_ispec"):
+        model._spec = types.MethodType(_safe_htdemucs_spec, model)
+        model._ispec = types.MethodType(_safe_htdemucs_ispec, model)
+        model._mask = types.MethodType(_safe_htdemucs_mask, model)
+
+
+class _DmlTorchHTDemucsWrapper(torch.nn.Module):
+    def __init__(self, htd, device):
+        super().__init__()
+        self.htd = htd
+        self.core = _HTDemucsCoreModule(htd).to(device).eval()
+        self.sources = htd.sources
+        self.samplerate = htd.samplerate
+        self.segment = htd.segment
+        self.audio_channels = htd.audio_channels
+        self.device = device
+
+    def to(self, *_args, **_kwargs):
+        return self
+
+    def forward(self, mix):
+        with torch.inference_mode(False), torch.no_grad():
+            mix_cpu = mix.detach().cpu().float().clone()
+            training_length = int(self.segment * self.samplerate)
+            length_pre_pad = None
+            if mix_cpu.shape[-1] < training_length:
+                length_pre_pad = mix_cpu.shape[-1]
+                mix_cpu = torch.nn.functional.pad(mix_cpu, (0, training_length - length_pre_pad))
+            spectrum = _safe_htdemucs_spec(self.htd, mix_cpu)
+            magnitude = self.htd._magnitude(spectrum).contiguous()
+            magnitude_mean = magnitude.mean(dim=(1, 2, 3), keepdim=True)
+            magnitude_std = magnitude.std(dim=(1, 2, 3), keepdim=True)
+            mix_mean = mix_cpu.mean(dim=(1, 2), keepdim=True)
+            mix_std = mix_cpu.std(dim=(1, 2), keepdim=True)
+            frequency_output, time_output = self.core(
+                ((magnitude - magnitude_mean) / (1e-5 + magnitude_std)).to(self.device),
+                ((mix_cpu - mix_mean) / (1e-5 + mix_std)).to(self.device),
+            )
+            frequency_output = frequency_output.cpu() * magnitude_std[:, None] + magnitude_mean[:, None]
+            time_output = time_output.cpu() * mix_std[:, None] + mix_mean[:, None]
+            masked = self.htd._mask(spectrum, frequency_output)
+            output = _safe_htdemucs_ispec(self.htd, masked, training_length) + time_output
+            if length_pre_pad:
+                output = output[..., :length_pre_pad]
+            return output
+
+
 class _DmlOnnxHTDemucsWrapper(torch.nn.Module):
     def __init__(self, htd, ort_sess):
         super().__init__()
@@ -3427,9 +3489,18 @@ class _DmlOnnxHTDemucsWrapper(torch.nn.Module):
             mix_cpu = torch.nn.functional.pad(mix_cpu, (0, training_length - length_pre_pad))
         z = _safe_htdemucs_spec(htd, mix_cpu)
         mag = htd._magnitude(z).contiguous()
-        x_freq_np, xt_time_np = self.ort_sess.run(None, {"mag": mag.numpy(), "mix": mix_cpu.contiguous().numpy()})
-        zout = htd._mask(z, torch.from_numpy(x_freq_np))
-        out = _safe_htdemucs_ispec(htd, zout, training_length) + torch.from_numpy(xt_time_np)
+        mag_mean = mag.mean(dim=(1, 2, 3), keepdim=True)
+        mag_std = mag.std(dim=(1, 2, 3), keepdim=True)
+        mix_mean = mix_cpu.mean(dim=(1, 2), keepdim=True)
+        mix_std = mix_cpu.std(dim=(1, 2), keepdim=True)
+        x_freq_np, xt_time_np = self.ort_sess.run(None, {
+            "mag": ((mag - mag_mean) / (1e-5 + mag_std)).numpy(),
+            "mix": ((mix_cpu - mix_mean) / (1e-5 + mix_std)).contiguous().numpy(),
+        })
+        frequency_output = torch.from_numpy(x_freq_np) * mag_std[:, None] + mag_mean[:, None]
+        time_output = torch.from_numpy(xt_time_np) * mix_std[:, None] + mix_mean[:, None]
+        zout = htd._mask(z, frequency_output)
+        out = _safe_htdemucs_ispec(htd, zout, training_length) + time_output
         if length_pre_pad:
             out = out[..., :length_pre_pad]
         return out
@@ -3441,11 +3512,13 @@ def _build_dml_onnx_wrapper(htd_cpu):
         return None
     cache_dir = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "AI-DJ-AutoCue")
     os.makedirs(cache_dir, exist_ok=True)
-    onnx_path = os.path.join(cache_dir, "htdemucs_core_v1.onnx")
+    onnx_path = os.path.join(cache_dir, "htdemucs_core_v2.onnx")
     if not os.path.exists(onnx_path):
         training_length = int(htd_cpu.segment * htd_cpu.samplerate)
         dummy_mix = torch.zeros(1, htd_cpu.audio_channels, training_length, dtype=torch.float32)
         dummy_mag = htd_cpu._magnitude(_safe_htdemucs_spec(htd_cpu, dummy_mix))
+        dummy_mag = (dummy_mag - dummy_mag.mean(dim=(1, 2, 3), keepdim=True)) / (1e-5 + dummy_mag.std(dim=(1, 2, 3), keepdim=True))
+        dummy_mix = (dummy_mix - dummy_mix.mean(dim=(1, 2), keepdim=True)) / (1e-5 + dummy_mix.std(dim=(1, 2), keepdim=True))
         core = _HTDemucsCoreModule(htd_cpu).eval()
         tmp_onnx = onnx_path + ".tmp"
         torch.onnx.export(
@@ -3456,12 +3529,13 @@ def _build_dml_onnx_wrapper(htd_cpu):
             output_names=["x_freq", "xt_time"],
             opset_version=17,
             do_constant_folding=True,
+            dynamo=False,
         )
         os.replace(tmp_onnx, onnx_path)
     so = _ort.SessionOptions()
     so.enable_mem_pattern = False
     so.execution_mode = _ort.ExecutionMode.ORT_SEQUENTIAL
-    sess = _ort.InferenceSession(onnx_path, sess_options=so, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
+    sess = _ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
     return _DmlOnnxHTDemucsWrapper(htd_cpu, sess)
 def _get_demucs_stem_model(device="cuda"):
     dev = _resolve_torch_device(device)
@@ -3471,14 +3545,20 @@ def _get_demucs_stem_model(device="cuda"):
     mdl = get_model("htdemucs")
     mdl.eval()
     if IS_DIRECTML or str(dev).casefold() == "cpu":
-        mdl._spec = types.MethodType(_safe_htdemucs_spec, mdl)
-        mdl._ispec = types.MethodType(_safe_htdemucs_ispec, mdl)
+        _install_safe_stem_fft(mdl)
         try:
-            dml_wrap = _build_dml_onnx_wrapper(mdl.cpu())
-            if dml_wrap is not None:
+            bag_models = list(getattr(mdl, "models", []) or [])
+            core_model = bag_models[0] if len(bag_models) == 1 else mdl
+            if IS_DIRECTML:
+                dml_wrap = _DmlTorchHTDemucsWrapper(core_model, dev)
                 _DEMUCS_STEM_MODEL["model"] = dml_wrap
                 _DEMUCS_STEM_MODEL["device"] = dev
                 _DEMUCS_STEM_MODEL["dml_onnx_active"] = True
+                return dml_wrap, torch.device("cpu")
+            dml_wrap = _build_dml_onnx_wrapper(core_model.cpu())
+            if dml_wrap is not None:
+                _DEMUCS_STEM_MODEL["model"] = dml_wrap
+                _DEMUCS_STEM_MODEL["device"] = dev
                 return dml_wrap, torch.device("cpu")
         except Exception:
             pass
@@ -3732,11 +3812,10 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
         if need_vdj:
             n_fft = 2048
             hop = 512
-            win = torch.hann_window(n_fft)
-            stft = torch.stft(drums, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
-            freqs = torch.fft.rfftfreq(n_fft, d=1.0 / sr).view(1, -1, 1)
-            hihat_mask = (freqs >= 2400.0).float()
-            hihat = torch.istft(stft * hihat_mask, n_fft=n_fft, hop_length=hop, window=win, length=drums.shape[1])
+            stft = _numpy_safe_spectro(drums, n_fft=n_fft, hop_length=hop)
+            frequencies = torch.fft.rfftfreq(n_fft, d=1.0 / sr).view(1, -1, 1)
+            hihat_mask = (frequencies >= 2400.0).float()
+            hihat = _numpy_safe_ispectro(stft * hihat_mask, hop_length=hop, length=drums.shape[1])
             kick = drums - hihat
 
     si = subprocess.STARTUPINFO() if os.name == "nt" else None
@@ -3745,6 +3824,7 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
 
     tmp_dir = tempfile.mkdtemp(prefix="djstems_")
     done_tags = []
+    encode_jobs = []
     try:
         if need_vdj:
             streams = [
@@ -3764,17 +3844,21 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
             for idx, (title, _) in enumerate(streams):
                 cmd.extend([f"-metadata:s:a:{idx}", f"title={title}", f"-disposition:a:{idx}", "0"])
             tmp_vdj_out = f"{vdj_out}.tmp-{os.getpid()}-{threading.get_ident()}"
-            try:
-                cmd.extend(["-c:a", "aac", "-b:a", "320k", "-ar", str(source_rate), "-f", "matroska", tmp_vdj_out])
-                subprocess.check_call(cmd, startupinfo=si)
-                _stamp_vdj_matroska_signature(tmp_vdj_out)
-                if not _vdj_stems_are_valid(tmp_vdj_out, filepath):
-                    raise RuntimeError("Generated VirtualDJ stem sidecar failed compatibility validation")
-                os.replace(tmp_vdj_out, vdj_out)
-            finally:
-                if os.path.exists(tmp_vdj_out):
-                    os.remove(tmp_vdj_out)
-            done_tags.append(".vdjstems")
+            cmd.extend(["-c:a", "aac", "-b:a", "320k", "-ar", str(source_rate), "-f", "matroska", tmp_vdj_out])
+
+            def encode_vdj(command=cmd, temporary_output=tmp_vdj_out):
+                try:
+                    subprocess.check_call(command, startupinfo=si)
+                    _stamp_vdj_matroska_signature(temporary_output)
+                    if not _vdj_stems_are_valid(temporary_output, filepath):
+                        raise RuntimeError("Generated VirtualDJ stem sidecar failed compatibility validation")
+                    os.replace(temporary_output, vdj_out)
+                    return ".vdjstems"
+                finally:
+                    if os.path.exists(temporary_output):
+                        os.remove(temporary_output)
+
+            encode_jobs.append((".vdjstems", encode_vdj))
 
         if need_mp3:
             os.makedirs(mp3_dir, exist_ok=True)
@@ -3787,8 +3871,28 @@ def export_all_stems(filepath, stem_provider=None, make_vdj=True, make_mp3=False
                     "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", raw_p,
                     "-c:a", "libmp3lame", "-b:a", "320k", mp3_out
                 ]
-                subprocess.check_call(cmd, startupinfo=si)
-            done_tags.append("4xMP3")
+                temp_mp3_out = f"{mp3_out}.tmp-{os.getpid()}-{threading.get_ident()}.mp3"
+                cmd[-1] = temp_mp3_out
+
+                def encode_mp3(command=cmd, temporary_output=temp_mp3_out, final_output=mp3_out):
+                    try:
+                        subprocess.check_call(command, startupinfo=si)
+                        os.replace(temporary_output, final_output)
+                        return "4xMP3"
+                    finally:
+                        if os.path.exists(temporary_output):
+                            os.remove(temporary_output)
+
+                encode_jobs.append(("4xMP3", encode_mp3))
+
+        if encode_jobs:
+            worker_count = min(4, len(encode_jobs))
+            with ThreadPoolExecutor(max_workers=worker_count) as encoder_pool:
+                futures = [encoder_pool.submit(worker) for _label, worker in encode_jobs]
+                for future in futures:
+                    tag = future.result()
+                    if tag not in done_tags:
+                        done_tags.append(tag)
 
         return "+".join(done_tags)
     finally:
@@ -9380,7 +9484,7 @@ class StemMashupRow(ttk.Frame):
         self.selection_start = None
         self.selection_end = None
 
-        self.configure(width=348)
+        self.configure(width=366)
         self.grid_propagate(False)
         self.columnconfigure(2, weight=1)
         self.columnconfigure(3, weight=0)
@@ -9401,6 +9505,8 @@ class StemMashupRow(ttk.Frame):
             padx=(0, 6),
         )
         self.row_label.bind("<Button-1>", self.select)
+        self.row_label.bind("<Double-Button-1>", self.double_click_toggle)
+        self.bind("<Double-Button-1>", self.double_click_toggle)
         ttk.Button(
             self,
             text="Load",
@@ -9502,9 +9608,9 @@ class StemMashupRow(ttk.Frame):
         stem_mode = ttk.Combobox(
             stem_frame,
             textvariable=self.stem_mode_var,
-            values=("All", "Vocal", "Instr."),
+            values=("All", "Vocal", "Hi-hat", "Bass", "Instr.", "Kick"),
             state="readonly",
-            width=3,
+            width=8,
         )
         stem_mode.grid(row=1, column=5, padx=(0, 0), pady=(0, 0), ipady=0)
         stem_mode.configure(
@@ -9529,6 +9635,14 @@ class StemMashupRow(ttk.Frame):
     def select(self, _event=None):
         if callable(self.select_command):
             self.select_command(self.row_number - 1)
+        return "break"
+
+    def double_click_toggle(self, _event=None):
+        self.select()
+        if self.filepath:
+            self.toggle_play()
+            if not self.playing:
+                self.set_selected(False)
         return "break"
 
     def _cycle_loop_mode(self, _event=None):
@@ -9758,11 +9872,32 @@ class StemMashupRow(ttk.Frame):
                 "Instr.": 0.0,
                 "Kick": 0.0,
             },
+            "Hi-hat": {
+                "Vocal": 0.0,
+                "Hi-hat": 1.0,
+                "Bass": 0.0,
+                "Instr.": 0.0,
+                "Kick": 0.0,
+            },
+            "Bass": {
+                "Vocal": 0.0,
+                "Hi-hat": 0.0,
+                "Bass": 1.0,
+                "Instr.": 0.0,
+                "Kick": 0.0,
+            },
             "Instr.": {
                 "Vocal": 0.0,
                 "Hi-hat": 1.0,
                 "Bass": 1.0,
                 "Instr.": 1.0,
+                "Kick": 1.0,
+            },
+            "Kick": {
+                "Vocal": 0.0,
+                "Hi-hat": 0.0,
+                "Bass": 0.0,
+                "Instr.": 0.0,
                 "Kick": 1.0,
             },
         }.get(mode, {})
@@ -10711,6 +10846,7 @@ class StemMashupTimeline(tk.Canvas):
         jump_loop_command=None,
         copy_command=None,
         generate_stems_command=None,
+        transport_toggle_command=None,
     ):
         super().__init__(
             master,
@@ -10729,6 +10865,7 @@ class StemMashupTimeline(tk.Canvas):
         self.jump_loop_command = jump_loop_command
         self.copy_command = copy_command
         self.generate_stems_command = generate_stems_command
+        self.transport_toggle_command = transport_toggle_command
         self.clip_states = {}
         self.drag = None
         self._redraw_after = None
@@ -10743,6 +10880,7 @@ class StemMashupTimeline(tk.Canvas):
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Double-Button-1>", self._double_click_toggle)
         self.bind("<ButtonPress-2>", self._pan_press)
         self.bind("<B2-Motion>", self._pan_drag)
         self.bind("<ButtonRelease-2>", self._pan_release)
@@ -11378,6 +11516,18 @@ class StemMashupTimeline(tk.Canvas):
                 return index, row, x0, x1
         return None
 
+    def _double_click_toggle(self, event):
+        hit = self._hit_clip(float(self.canvasx(event.x)), float(event.y))
+        if hit is None:
+            return
+        _index, row, _x0, _x1 = hit
+        self.select_command(row.row_number - 1)
+        if row.filepath and callable(self.transport_toggle_command):
+            self.transport_toggle_command(row)
+            if not row.playing:
+                row.set_selected(False)
+        return "break"
+
     def _hover_cursor(self, event):
         canvas_x = float(self.canvasx(event.x))
         hit = self._hit_clip(canvas_x, float(event.y))
@@ -11808,7 +11958,7 @@ class StemMashupPage(ttk.Frame):
         ).pack(side="left", padx=(12, 0))
         workspace = ttk.Frame(self, style="TFrame")
         workspace.pack(fill="both", expand=True)
-        workspace.columnconfigure(0, minsize=348)
+        workspace.columnconfigure(0, minsize=366)
         workspace.columnconfigure(1, weight=1)
         workspace.rowconfigure(0, weight=1)
         rows_frame = ttk.Frame(workspace, style="TFrame")
@@ -11848,6 +11998,7 @@ class StemMashupPage(ttk.Frame):
             copy_command=self.copy_timeline_clip,
             generate_stems_command=self.generate_stems_for_clip,
             transport_seek_command=self.seek_mashup_transport,
+            transport_toggle_command=self.toggle_row_transport,
         )
         self.timeline.grid(row=0, column=0, sticky="nsew")
         self.timeline_scrollbar = ttk.Scrollbar(
@@ -18178,7 +18329,7 @@ class AutoCueApp:
             self.log("Loading htdemucs stem separation model into memory once...")
             _get_demucs_stem_model(COMPUTE_DEVICE)
             if _DEMUCS_STEM_MODEL.get("dml_onnx_active"):
-                self.log("DirectML ONNX GPU acceleration enabled for htdemucs stem separation!")
+                self.log("Torch DirectML GPU acceleration enabled for htdemucs stem separation!")
 
         batch_start = time.perf_counter()
         processed = 0
@@ -18436,7 +18587,63 @@ class AutoCueApp:
             self.status_var.set(final_status),
         ))
 
+def run_packaged_stem_benchmark():
+    try:
+        marker = sys.argv.index("--stem-benchmark")
+        filepath = sys.argv[marker + 1]
+        report_path = sys.argv[marker + 2]
+        if "--full-export" in sys.argv:
+            output_dir = tempfile.mkdtemp(prefix="packaged-stem-benchmark-")
+            started = time.perf_counter()
+            result = export_all_stems(
+                filepath,
+                make_vdj=True,
+                make_mp3=True,
+                device=COMPUTE_DEVICE,
+                overwrite=True,
+                output_dir=output_dir,
+            )
+            lines = [
+                f"backend={COMPUTE_DEVICE}",
+                f"label={COMPUTE_LABEL}",
+                f"result={result}",
+                f"elapsed={time.perf_counter() - started:.3f}",
+                f"output_dir={output_dir}",
+            ]
+            _atomic_write_text(report_path, "\n".join(lines) + "\n", encoding="utf-8")
+            return 0
+        wav, _sample_rate = torchaudio.load(filepath)
+        if wav.shape[0] == 1:
+            wav = wav.repeat(2, 1)
+        started = time.perf_counter()
+        with torch.inference_mode():
+            sources = _run_htdemucs_with_fallback(wav, COMPUTE_DEVICE)
+        elapsed = time.perf_counter() - started
+        model = _DEMUCS_STEM_MODEL.get("model")
+        lines = [
+            f"backend={COMPUTE_DEVICE}",
+            f"label={COMPUTE_LABEL}",
+            f"wrapper={type(model).__name__ if model is not None else 'none'}",
+            f"dml_active={_DEMUCS_STEM_MODEL.get('dml_onnx_active', False)}",
+            f"elapsed={elapsed:.3f}",
+        ]
+        lines.extend(
+            f"{name}_rms={float(value.square().mean().sqrt()):.6f}"
+            for name, value in sources.items()
+        )
+        _atomic_write_text(report_path, "\n".join(lines) + "\n", encoding="utf-8")
+        return 0
+    except Exception as exc:
+        import traceback
+        try:
+            _atomic_write_text(sys.argv[sys.argv.index("--stem-benchmark") + 2], traceback.format_exc(), encoding="utf-8")
+        finally:
+            return 1
+
+
 if __name__ == "__main__":
+    if "--stem-benchmark" in sys.argv:
+        sys.exit(run_packaged_stem_benchmark())
     if "--self-test" in sys.argv:
         sys.exit(run_packaged_self_test())
     r = TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
