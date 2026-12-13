@@ -3344,6 +3344,69 @@ class _HTDemucsCoreModule(torch.nn.Module):
         x = x.view(B, S, -1, Fq, T) * std[:, None] + mean[:, None]
         xt = xt.view(B, S, -1, mix.shape[-1]) * stdt[:, None] + meant[:, None]
         return x, xt
+def _numpy_safe_spectro(x, n_fft=4096, hop_length=1024):
+    samples = x.detach().cpu().float().numpy()
+    leading = samples.shape[:-1]
+    flattened = samples.reshape(-1, samples.shape[-1])
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    padded = np.pad(flattened, ((0, 0), (n_fft // 2, n_fft // 2)), mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft, axis=-1)[..., ::hop_length, :]
+    spectrum = np.fft.rfft(frames * window, n=n_fft, axis=-1)
+    spectrum = (spectrum / np.sqrt(n_fft)).astype(np.complex64)
+    spectrum = np.swapaxes(spectrum, -1, -2)
+    return torch.from_numpy(spectrum.reshape(*leading, n_fft // 2 + 1, spectrum.shape[-1]))
+
+
+def _numpy_safe_ispectro(z, hop_length=1024, length=None):
+    values = z.detach().cpu().numpy().astype(np.complex64, copy=False)
+    leading = values.shape[:-2]
+    frequency_count, frame_count = values.shape[-2:]
+    n_fft = 2 * frequency_count - 2
+    flat = values.reshape(-1, frequency_count, frame_count)
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    output_length = (frame_count - 1) * hop_length + n_fft
+    output = np.zeros((flat.shape[0], output_length), dtype=np.float32)
+    norm = np.zeros(output_length, dtype=np.float32)
+    for frame_index in range(frame_count):
+        start = frame_index * hop_length
+        inverse = np.fft.irfft(
+            flat[:, :, frame_index] * np.sqrt(n_fft),
+            n=n_fft,
+            axis=-1,
+        ).astype(np.float32)
+        output[:, start:start + n_fft] += inverse * window
+        norm[start:start + n_fft] += window * window
+    output /= np.maximum(norm[None, :], 1e-12)
+    crop = n_fft // 2
+    target_length = max(0, output_length - 2 * crop) if length is None else int(length)
+    output = output[:, crop:crop + target_length]
+    return torch.from_numpy(output.reshape(*leading, target_length))
+
+
+def _safe_htdemucs_spec(model, mix):
+    hop = model.hop_length
+    n_fft = model.nfft
+    target_frames = int(math.ceil(mix.shape[-1] / hop))
+    padding = hop // 2 * 3
+    padded = torch.nn.functional.pad(
+        mix,
+        (padding, padding + target_frames * hop - mix.shape[-1]),
+        mode="reflect",
+    )
+    spectrum = _numpy_safe_spectro(padded, n_fft, hop)[..., :-1, :]
+    return spectrum[..., 2:2 + target_frames]
+
+
+def _safe_htdemucs_ispec(model, spectrum, length=None, scale=0):
+    hop = model.hop_length // (4 ** scale)
+    padded = torch.nn.functional.pad(spectrum, (0, 0, 0, 1))
+    padded = torch.nn.functional.pad(padded, (2, 2))
+    padding = hop // 2 * 3
+    target_length = hop * int(math.ceil(length / hop)) + 2 * padding
+    restored = _numpy_safe_ispectro(padded, hop_length=hop, length=target_length)
+    return restored[..., padding:padding + length]
+
+
 class _DmlOnnxHTDemucsWrapper(torch.nn.Module):
     def __init__(self, htd, ort_sess):
         super().__init__()
@@ -3362,11 +3425,11 @@ class _DmlOnnxHTDemucsWrapper(torch.nn.Module):
         if mix_cpu.shape[-1] < training_length:
             length_pre_pad = mix_cpu.shape[-1]
             mix_cpu = torch.nn.functional.pad(mix_cpu, (0, training_length - length_pre_pad))
-        z = htd._spec(mix_cpu)
+        z = _safe_htdemucs_spec(htd, mix_cpu)
         mag = htd._magnitude(z).contiguous()
         x_freq_np, xt_time_np = self.ort_sess.run(None, {"mag": mag.numpy(), "mix": mix_cpu.contiguous().numpy()})
         zout = htd._mask(z, torch.from_numpy(x_freq_np))
-        out = htd._ispec(zout, training_length) + torch.from_numpy(xt_time_np)
+        out = _safe_htdemucs_ispec(htd, zout, training_length) + torch.from_numpy(xt_time_np)
         if length_pre_pad:
             out = out[..., :length_pre_pad]
         return out
@@ -3382,7 +3445,7 @@ def _build_dml_onnx_wrapper(htd_cpu):
     if not os.path.exists(onnx_path):
         training_length = int(htd_cpu.segment * htd_cpu.samplerate)
         dummy_mix = torch.zeros(1, htd_cpu.audio_channels, training_length, dtype=torch.float32)
-        dummy_mag = htd_cpu._magnitude(htd_cpu._spec(dummy_mix))
+        dummy_mag = htd_cpu._magnitude(_safe_htdemucs_spec(htd_cpu, dummy_mix))
         core = _HTDemucsCoreModule(htd_cpu).eval()
         tmp_onnx = onnx_path + ".tmp"
         torch.onnx.export(
@@ -3408,6 +3471,8 @@ def _get_demucs_stem_model(device="cuda"):
     mdl = get_model("htdemucs")
     mdl.eval()
     if IS_DIRECTML:
+        mdl._spec = types.MethodType(_safe_htdemucs_spec, mdl)
+        mdl._ispec = types.MethodType(_safe_htdemucs_ispec, mdl)
         try:
             dml_wrap = _build_dml_onnx_wrapper(mdl.cpu())
             if dml_wrap is not None:
@@ -17657,13 +17722,22 @@ class AutoCueApp:
                 state = {}
                 self.cfg["watch_file_state"] = state
             state.update(snapshot)
+            queued = 0
+            for path in snapshot:
+                result = self.job_state.get("items", {}).get(path)
+                if result is None or result.get("status") not in ("applied", "pending"):
+                    self._enqueue_watched_file(path, "initial import")
+                    queued += 1
             if errors:
                 self.log(f"Watch baseline completed with {len(errors)} file error(s): {errors[0]}")
+            self.log(f"Watch baseline captured: {len(snapshot)} audio file(s); {queued} queued for initial processing")
             self.cfg["watch_enabled"] = True
             self.watch_enabled_var.set(True)
             save_config(self.cfg)
             self.refresh_watched_library_list()
             self.start_watch_thread()
+            if queued and self.watch_auto_process_var.get():
+                self.process_next_watched()
 
     def remove_watched_library(self):
         selection = self.watch_listbox.curselection()

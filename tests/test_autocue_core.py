@@ -127,6 +127,35 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
 
+    def test_numpy_safe_stft_round_trips_torch_normalized_spectrogram(self):
+        import torch
+
+        torch.manual_seed(7)
+        samples = torch.randn(1, 256)
+        window = torch.hann_window(32)
+        torch_spectrum = torch.stft(
+            samples,
+            32,
+            8,
+            window=window,
+            normalized=True,
+            center=True,
+            return_complex=True,
+        )
+        safe_spectrum = app._numpy_safe_spectro(samples, 32, 8)
+        self.assertLess(float((safe_spectrum - torch_spectrum).abs().max()), 1e-5)
+        restored = app._numpy_safe_ispectro(safe_spectrum, 8, 256)
+        torch_restored = torch.istft(
+            torch_spectrum,
+            32,
+            8,
+            window=window,
+            normalized=True,
+            center=True,
+            length=256,
+        )
+        self.assertLess(float((restored - torch_restored).abs().max()), 1e-5)
+
     def test_ffmpeg_decode_uses_thread_limit_and_reports_errors(self):
         with mock.patch.object(app, "_usable_media_binary", return_value=True), \
                 mock.patch.object(app, "FFMPEG_BIN", "ffmpeg.exe", create=True), \
@@ -153,6 +182,28 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         with mock.patch.object(app, "_resolve_torch_device", return_value=adapter):
             device = app._resolve_turbo_device(app.COMPUTE_DEVICE)
             self.assertEqual(device, adapter)
+
+    def test_added_watched_library_queues_existing_unprocessed_tracks(self):
+        instance = object.__new__(app.AutoCueApp)
+        instance.cfg = {"watched_libraries": [], "watch_file_state": {}}
+        instance.job_state = {"items": {}}
+        instance.watch_enabled_var = FakeVar()
+        instance.watch_auto_process_var = FakeVar(False)
+        instance.watch_queue = []
+        instance.watch_queue_keys = set()
+        instance.watch_processing_path = None
+        instance.watch_queue_var = FakeVar("Watch queue: 0")
+        instance.watch_thread = None
+        instance.watch_stop_event = threading.Event()
+        instance.refresh_watched_library_list = lambda: None
+        instance.start_watch_thread = lambda: None
+        instance.log = lambda _message: None
+        path = os.path.normcase(os.path.abspath("initial.mp3"))
+        instance._watched_snapshot = lambda _folders: ({path: [123, 456]}, [])
+        with mock.patch.object(app.filedialog, "askdirectory", return_value="D:\\DJ"), \
+                mock.patch.object(app, "save_config", return_value=True):
+            instance.add_watched_library()
+        self.assertEqual(instance.watch_queue, [(os.path.abspath(path), "initial import")])
 
     def test_packaged_ffmpeg_discovery_finds_bundled_binary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
