@@ -148,10 +148,11 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
                 "NVIDIA GeForce RTX 3070 Laptop GPU",
             )
 
-    def test_directml_turbo_device_uses_cpu(self):
-        with mock.patch.object(app, "IS_DIRECTML", True, create=True):
+    def test_directml_turbo_device_uses_accelerator(self):
+        adapter = "privateuseone:0"
+        with mock.patch.object(app, "_resolve_torch_device", return_value=adapter):
             device = app._resolve_turbo_device(app.COMPUTE_DEVICE)
-            self.assertEqual(str(device), "cpu")
+            self.assertEqual(device, adapter)
 
     def test_packaged_ffmpeg_discovery_finds_bundled_binary(self):
         with tempfile.TemporaryDirectory() as temp_dir:

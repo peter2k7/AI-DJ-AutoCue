@@ -13,8 +13,8 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
-    name: Build Windows (.exe)
+  build-windows-compact:
+    name: Build Windows Compact (.exe)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -75,7 +75,7 @@ jobs:
           $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
           $cuenetOnnxArg = if (Test-Path "turbo_cuenet.onnx") { "--add-data=turbo_cuenet.onnx;." } else { "" }
           pyinstaller --noconfirm --clean --windowed --onedir `
-            --name "AI-DJ-AutoCue" `
+            --name "AI-DJ-AutoCue-Compact" `
             --collect-all "allin1_infer" `
             --collect-all "demucs_infer" `
             --collect-all "onnxruntime" `
@@ -102,18 +102,118 @@ jobs:
             $cuenetArg `
             $cuenetOnnxArg `
             gui_autocue.py
-          & "dist\AI-DJ-AutoCue\AI-DJ-AutoCue.exe" --self-test
-          if ($LASTEXITCODE -ne 0) { throw "Packaged Windows self-test failed" }
-          Compress-Archive -Path "dist\AI-DJ-AutoCue\*" -DestinationPath "AI-DJ-AutoCue-Windows-x64.zip"
-          $archiveSize = (Get-Item "AI-DJ-AutoCue-Windows-x64.zip").Length
+          & "dist\AI-DJ-AutoCue-Compact\AI-DJ-AutoCue-Compact.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Packaged compact Windows self-test failed" }
+          Compress-Archive -Path "dist\AI-DJ-AutoCue-Compact\*" -DestinationPath "AI-DJ-AutoCue-Windows-x64-Compact.zip"
+          $archiveSize = (Get-Item "AI-DJ-AutoCue-Windows-x64-Compact.zip").Length
           Write-Host "Windows ZIP size: $([math]::Round($archiveSize / 1MB, 1)) MB"
           if ($archiveSize -gt 750MB) { throw "Windows release ZIP unexpectedly exceeds 750 MB; aborting oversized CUDA/runtime bundle" }
 
-      - name: Upload Windows artifact
+      - name: Upload compact Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AI-DJ-AutoCue-Windows-x64
-          path: AI-DJ-AutoCue-Windows-x64.zip
+          name: AI-DJ-AutoCue-Windows-x64-Compact
+          path: AI-DJ-AutoCue-Windows-x64-Compact.zip
+
+  build-windows-gpu:
+    name: Build Windows GPU Standalone (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download portable FFmpeg
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\ffmpeg-release.zip"
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip" -OutFile $archive
+          Expand-Archive $archive -DestinationPath "$env:RUNNER_TEMP\ffmpeg-release" -Force
+          $ffmpeg = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-release" -Filter ffmpeg.exe -Recurse | Where-Object { $_.Length -gt 1MB } | Select-Object -First 1
+          $ffprobe = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-release" -Filter ffprobe.exe -Recurse | Where-Object { $_.Length -gt 1MB } | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw "Real portable FFmpeg and ffprobe binaries were not found" }
+          "FFMPEG_REAL_PATH=$($ffmpeg.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FFPROBE_REAL_PATH=$($ffprobe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install pinned Python dependencies (DirectML GPU build)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-release-windows.txt
+
+      - name: Run fixture tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Download portable mpv for Windows
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-x86_64-.*\.7z$' -and $_.name -notmatch '^mpv-dev-' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { throw "No Windows x86_64 mpv build found" }
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv.7z
+          & 7z x mpv.7z -ompv-portable -y | Out-Null
+          $mpv = Get-ChildItem -Path mpv-portable -Filter mpv.exe -Recurse | Select-Object -First 1
+          if (-not $mpv) { throw "mpv.exe missing from archive" }
+          $mpvDll = Join-Path $mpv.DirectoryName "d3dcompiler_43.dll"
+          if (-not (Test-Path $mpvDll)) { throw "d3dcompiler_43.dll missing from mpv archive" }
+          "MPV_PATH=$($mpv.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MPV_DLL_PATH=$mpvDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build GPU standalone executable with PyInstaller
+        shell: pwsh
+        run: |
+          $ffmpegPath = $env:FFMPEG_REAL_PATH
+          $ffprobePath = $env:FFPROBE_REAL_PATH
+          $mpvPath = $env:MPV_PATH
+          $mpvDllPath = $env:MPV_DLL_PATH
+          $cuenetArg = if (Test-Path "turbo_cuenet.pt") { "--add-data=turbo_cuenet.pt;." } else { "" }
+          $cuenetOnnxArg = if (Test-Path "turbo_cuenet.onnx") { "--add-data=turbo_cuenet.onnx;." } else { "" }
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name "AI-DJ-AutoCue-GPU" `
+            --collect-all "allin1_infer" `
+            --collect-all "demucs_infer" `
+            --collect-all "torch_directml" `
+            --collect-all "onnxruntime" `
+            --collect-all "onnx" `
+            --collect-all "onnxscript" `
+            --collect-all "julius" `
+            --collect-all "hydra" `
+            --collect-all "omegaconf" `
+            --collect-all "tkinterdnd2" `
+            --collect-submodules "mutagen" `
+            --copy-metadata "numpy" `
+            --copy-metadata "torch" `
+            --copy-metadata "torchaudio" `
+            --copy-metadata "scipy" `
+            --copy-metadata "mutagen" `
+            --hidden-import "scipy.signal" `
+            --hidden-import "scipy.ndimage" `
+            --hidden-import "tkinter.colorchooser" `
+            --add-binary "$ffmpegPath;." `
+            --add-binary "$ffprobePath;." `
+            --add-binary "$mpvPath;." `
+            --add-binary "$mpvDllPath;." `
+            --add-data "assets\powered-by-ixoye.png;assets" `
+            $cuenetArg `
+            $cuenetOnnxArg `
+            gui_autocue.py
+          & "dist\AI-DJ-AutoCue-GPU\AI-DJ-AutoCue-GPU.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Packaged GPU Windows self-test failed" }
+          Compress-Archive -Path "dist\AI-DJ-AutoCue-GPU\*" -DestinationPath "AI-DJ-AutoCue-Windows-GPU-Standalone.zip"
+          $archiveSize = (Get-Item "AI-DJ-AutoCue-Windows-GPU-Standalone.zip").Length
+          Write-Host "GPU Windows ZIP size: $([math]::Round($archiveSize / 1MB, 1)) MB"
+          if ($archiveSize -gt 1.5GB) { throw "GPU standalone ZIP unexpectedly exceeds 1.5 GB" }
+
+      - name: Upload GPU Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-DJ-AutoCue-Windows-GPU-Standalone
+          path: AI-DJ-AutoCue-Windows-GPU-Standalone.zip
 
   build-macos:
     name: Build macOS (.app)
@@ -211,7 +311,7 @@ jobs:
 
   publish-release:
     name: Attach Binaries to GitHub Release
-    needs: [build-windows, build-macos, package-windows-cuda-source]
+    needs: [build-windows-compact, build-windows-gpu, build-macos, package-windows-cuda-source]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -219,7 +319,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete-asset "$GITHUB_REF_NAME" "AI-DJ-AutoCue-Windows-CUDA-Source.zip" -y || true
+        run: |
+          gh release delete-asset "$GITHUB_REF_NAME" "AI-DJ-AutoCue-Windows-CUDA-Source.zip" -y || true
+          gh release delete-asset "$GITHUB_REF_NAME" "AI-DJ-AutoCue-Windows-x64.zip" -y || true
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -230,6 +332,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            AI-DJ-AutoCue-Windows-x64.zip
+            AI-DJ-AutoCue-Windows-x64-Compact.zip
+            AI-DJ-AutoCue-Windows-GPU-Standalone.zip
             AI-DJ-AutoCue-Windows-CUDA-Source.7z
             AI-DJ-AutoCue-macOS-arm64.zip

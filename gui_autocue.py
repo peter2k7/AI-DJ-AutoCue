@@ -2272,8 +2272,6 @@ ACCELERATED_BACKEND = IS_DIRECTML or str(COMPUTE_DEVICE).casefold() in ("cuda", 
 
 
 def _resolve_turbo_device(device):
-    if IS_DIRECTML:
-        return torch.device("cpu")
     return _resolve_torch_device(device)
 
 
@@ -4037,7 +4035,7 @@ def _get_turbo_cuenet(device="cpu"):
 def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
     onnx_session = (
         _get_turbo_onnx_session()
-        if str(device).casefold() not in ("cuda", "mps")
+        if not IS_DIRECTML and str(device).casefold() not in ("cuda", "mps")
         else None
     )
     dev = torch.device("cpu") if onnx_session is not None else _resolve_turbo_device(device)
@@ -15483,11 +15481,17 @@ class AutoCueApp:
         results.append({"check": "Compute / GPU", "status": gpu_status, "details": gpu_detail})
 
         onnx_model_path = _turbo_model_path("turbo_cuenet.onnx")
-        if onnx_model_path:
+        if IS_DIRECTML and not isinstance(COMPUTE_DEVICE, str):
+            results.append({
+                "check": "TurboCueNet DirectML",
+                "status": "PASS",
+                "details": f"PyTorch DirectML GPU model · {COMPUTE_LABEL}",
+            })
+        elif onnx_model_path:
             results.append({
                 "check": "TurboCueNet ONNX",
                 "status": "PASS",
-                "details": f"Optimized CPU GRU path · {os.path.getsize(onnx_model_path) / (1024 * 1024):.1f} MB model; DirectML retained for stem separation",
+                "details": f"Optimized CPU GRU path · {os.path.getsize(onnx_model_path) / (1024 * 1024):.1f} MB model",
             })
         model_paths = [
             os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "turbo_cuenet.pt"),
