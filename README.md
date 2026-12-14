@@ -218,7 +218,7 @@ The queue is a persistent, sortable table of every completed, pending, failed, s
 
 ### 3. Cue Editor
 
-![Cue Editor page](docs/images/cue-editor updated.png)
+![Cue Editor page](docs/images/cue-editor.png)
 
 This page controls live cue overlays, standalone cue playback, deck synchronization, and player pop-out behavior.
 
