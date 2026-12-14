@@ -803,6 +803,346 @@ class DeckVuMeter(tk.Canvas):
             )
 
 
+def _beat_bar_position(position, bpm, grid_anchor=None, beats_per_bar=4):
+    try:
+        bpm = float(bpm)
+        position = float(position)
+        beats_per_bar = int(beats_per_bar)
+    except (TypeError, ValueError):
+        return None
+    if not 30.0 <= bpm <= 300.0 or beats_per_bar < 1:
+        return None
+    try:
+        anchor = float(grid_anchor) if grid_anchor is not None else 0.0
+    except (TypeError, ValueError):
+        anchor = 0.0
+    beat_index = max(0, int(math.floor((position - anchor) * bpm / 60.0 + 0.000001)))
+    return beat_index // beats_per_bar + 1, beat_index % beats_per_bar + 1
+
+
+def _phrase_position(bar, bars_per_phrase=16):
+    try:
+        bar = max(1, int(bar))
+        bars_per_phrase = max(1, int(bars_per_phrase))
+    except (TypeError, ValueError):
+        return None
+    phrase = (bar - 1) // bars_per_phrase + 1
+    phrase_bar = (bar - 1) % bars_per_phrase + 1
+    return phrase, phrase_bar
+
+
+def _bar_count_text(total_beats):
+    try:
+        total_beats = max(1, int(total_beats))
+    except (TypeError, ValueError):
+        return "—"
+    bar = (total_beats - 1) // 4
+    beat = (total_beats - 1) % 4 + 1
+    return f"{bar}.{beat}"
+
+
+class BeatBarIndicator(tk.Canvas):
+    def __init__(
+        self,
+        master,
+        deck_label="",
+        width=178,
+        height=64,
+        playback_provider=None,
+        phrase_bars=16,
+        on_phrase_bars_changed=None,
+        compact=False,
+    ):
+        super().__init__(
+            master,
+            width=width,
+            height=height,
+            bg=_widget_background(master) if compact else THEME["body"],
+            bd=0,
+            highlightthickness=0,
+        )
+        self.deck_label = str(deck_label)
+        self.playback_provider = playback_provider
+        self.on_phrase_bars_changed = on_phrase_bars_changed
+        self.compact = bool(compact)
+        try:
+            self.phrase_bars = max(4, min(32, int(phrase_bars)))
+        except (TypeError, ValueError):
+            self.phrase_bars = 16
+        if self.phrase_bars not in (4, 8, 16, 32):
+            self.phrase_bars = 16
+        self.phrase_bars_var = tk.StringVar(value=str(self.phrase_bars))
+        if self.compact:
+            self.phrase_bars_button = ctk.CTkButton(
+                self,
+                textvariable=self.phrase_bars_var,
+                command=self._cycle_phrase_bars,
+                width=39,
+                height=22,
+                corner_radius=7,
+                fg_color="#2A3442",
+                hover_color="#34465A",
+                text_color="#FFFFFF",
+                bg_color=_widget_background(master),
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.phrase_bars_button.place(x=53, y=20)
+        else:
+            self.phrase_bars_button = ttk.Button(
+                self,
+                textvariable=self.phrase_bars_var,
+                command=self._cycle_phrase_bars,
+                width=3,
+            )
+            self.phrase_bars_button.place(x=110, y=5)
+        Tooltip(self.phrase_bars_button, "Click to cycle phrase length: 4, 8, 16, 32 bars")
+        self._last_state = None
+        self._base_position = 0.0
+        self._sampled_at = 0.0
+        self._bpm = 0.0
+        self._grid_anchor = None
+        self._playing = False
+        self._rate = 0.0
+        self._last_input_position = None
+        self._tick_after = None
+        self.bind("<Configure>", lambda _event: self._draw())
+        self._tick_after = self.after(30, self._tick)
+
+    def destroy(self):
+        if self._tick_after is not None:
+            try:
+                self.after_cancel(self._tick_after)
+            except tk.TclError:
+                pass
+            self._tick_after = None
+        super().destroy()
+
+    def _cycle_phrase_bars(self):
+        options = (4, 8, 16, 32)
+        current_index = options.index(self.phrase_bars) if self.phrase_bars in options else 2
+        selected = options[(current_index + 1) % len(options)]
+        self.phrase_bars = selected
+        self.phrase_bars_var.set(str(selected))
+        self._draw()
+        if callable(self.on_phrase_bars_changed):
+            self.on_phrase_bars_changed(selected)
+
+    def _rounded_rect(self, x0, y0, x1, y1, radius, **kwargs):
+        radius = max(0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        return self.create_polygon(
+            [
+                x0 + radius, y0, x1 - radius, y0,
+                x1, y0, x1, y0 + radius,
+                x1, y1 - radius, x1, y1,
+                x1 - radius, y1, x0 + radius, y1,
+                x0, y1, x0, y1 - radius,
+                x0, y0 + radius, x0, y0,
+            ],
+            smooth=True,
+            splinesteps=18,
+            **kwargs,
+        )
+
+    def set_playback(self, position, bpm, grid_anchor=None, playing=False, rate=1.0):
+        try:
+            input_position = max(0.0, float(position))
+        except (TypeError, ValueError):
+            input_position = 0.0
+        playing = bool(playing)
+        try:
+            playback_rate = max(0.0, float(rate)) if playing else 0.0
+        except (TypeError, ValueError):
+            playback_rate = 1.0 if playing else 0.0
+        if playing and playback_rate <= 0.0:
+            playback_rate = 1.0
+        position_changed = (
+            self._last_input_position is None
+            or abs(input_position - self._last_input_position) >= 0.0001
+        )
+        timing_changed = (
+            bpm != self._bpm
+            or grid_anchor != self._grid_anchor
+            or playing != self._playing
+            or abs(playback_rate - self._rate) >= 0.001
+        )
+        if position_changed or timing_changed:
+            self._base_position = input_position
+            self._sampled_at = time.monotonic()
+            self._last_input_position = input_position
+            self._bpm = bpm
+            self._grid_anchor = grid_anchor
+            self._playing = playing
+            self._rate = playback_rate
+        self._refresh_phase()
+
+    def _refresh_phase(self):
+        elapsed = max(0.0, time.monotonic() - self._sampled_at)
+        position = self._base_position + elapsed * self._rate
+        state = (
+            _beat_bar_position(position, self._bpm, self._grid_anchor),
+            self._playing,
+        )
+        if state != self._last_state:
+            self._last_state = state
+            self._draw()
+
+    def _tick(self):
+        self._tick_after = None
+        try:
+            if not self.winfo_exists():
+                return
+            if callable(self.playback_provider):
+                playback = self.playback_provider()
+                if playback is not None:
+                    self.set_playback(*playback)
+            self._refresh_phase()
+            self._tick_after = self.after(30, self._tick)
+        except (tk.TclError, TypeError, ValueError):
+            return
+
+    def _draw(self):
+        self.delete("all")
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        phase, playing = self._last_state or (None, False)
+        if phase is not None:
+            phrase, phrase_bar = _phrase_position(phase[0], self.phrase_bars)
+            active_beat = phase[1] if playing else 0
+        else:
+            phrase, phrase_bar, active_beat = None, 0, 0
+        if not self.compact:
+            self._rounded_rect(
+                1,
+                1,
+                width - 1,
+                height - 1,
+                12,
+                fill=THEME["entry"],
+                outline=THEME["border"],
+                width=1,
+            )
+        if self.compact:
+            led_width = 14
+            led_height = 11
+            led_top = 5
+            led_left = 10
+            led_gap = 5
+        else:
+            led_width = 10
+            led_height = min(16, max(10, height - 14))
+            led_top = (height - led_height) / 2.0
+            led_left = 7
+            led_gap = 3
+        for index in range(4):
+            active = index + 1 == active_beat
+            x0 = led_left + index * (led_width + led_gap)
+            green_half = phase is None or phrase_bar <= self.phrase_bars / 2
+            active_color = "#39D98A" if green_half else "#FF3B4F"
+            fill = active_color if active else "#26353A" if green_half else "#3A2630"
+            outline = "#75F0B3" if active and green_half else "#FF687A"
+            self._rounded_rect(
+                x0,
+                led_top,
+                x0 + led_width,
+                led_top + led_height,
+                led_width / 2.0,
+                fill=fill,
+                outline=outline if active else "#59404A",
+                width=1,
+            )
+        if phase is None:
+            beat_counter = "BEAT —"
+            bar_counter = "BAR —"
+            phrase_counter = "PHR—"
+        else:
+            bar, beat = phase
+            total_beat = (bar - 1) * 4 + beat
+            beat_counter = f"BEAT {total_beat:03d}"
+            bar_counter = f"BAR {_bar_count_text(total_beat)}"
+            phrase_counter = f"PHR {phrase:02d}"
+        if self.compact:
+            self.create_text(
+                8,
+                31,
+                anchor="w",
+                text="Bars:",
+                fill=THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.create_text(
+                90,
+                10,
+                anchor="w",
+                text=f"P{phrase:02d}" if phase is not None else "P—",
+                fill="#58A6FF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.create_text(
+                8,
+                55,
+                anchor="w",
+                text=f"BEAT {total_beat:03d}" if phase is not None else "BEAT —",
+                fill="#FFFFFF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 8, "bold"),
+            )
+            self.create_text(
+                66,
+                55,
+                anchor="w",
+                text=(
+                    f"BAR {_bar_count_text(total_beat)}"
+                    if phase is not None
+                    else "BAR —"
+                ),
+                fill="#FFFFFF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 8, "bold"),
+            )
+            return
+        self.create_text(
+            62,
+            18,
+            anchor="w",
+            text="Phrase:",
+            fill=THEME["muted"],
+            font=("Segoe UI", 7, "bold"),
+        )
+        readout_x = 62
+        if self.deck_label:
+            self.create_text(
+                readout_x,
+                40,
+                anchor="w",
+                text=self.deck_label,
+                fill=THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            readout_x += 17
+        self.create_text(
+            readout_x,
+            40,
+            anchor="w",
+            text=beat_counter,
+            fill="#FFFFFF" if phase is not None else THEME["muted"],
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.create_text(
+            readout_x,
+            56,
+            anchor="w",
+            text=bar_counter,
+            fill="#FFFFFF" if phase is not None else THEME["muted"],
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.create_text(
+            readout_x + 63,
+            56,
+            anchor="w",
+            text=phrase_counter,
+            fill="#58A6FF" if phase is not None else THEME["muted"],
+            font=("Segoe UI", 7, "bold"),
+        )
+
+
 class HorizontalVuMeter(tk.Canvas):
     def __init__(self, master, width=150, height=16):
         super().__init__(
@@ -5518,6 +5858,7 @@ class SectionBarOverlay(tk.Toplevel):
         ttk.Button(audition_bar, text="▶", width=3, command=lambda: self.step_audition_cue(1)).pack(side="left", padx=(4, 0))
         ttk.Button(audition_bar, text="Stop", command=self.stop_cue_audition).pack(side="left", padx=(4, 0))
         self.live_deck_play_buttons = {}
+        self.beat_bar_indicators = {}
         if not self.player_mode:
             deck_ids = (
                 [int(self.deck_filter)]
@@ -5535,6 +5876,15 @@ class SectionBarOverlay(tk.Toplevel):
                 )
                 button.pack(side="left", padx=(6, 0))
                 self.live_deck_play_buttons[deck_id] = button
+                indicator = BeatBarIndicator(
+                    audition_bar,
+                    deck_label=f"D{deck_id}",
+                    playback_provider=lambda target_deck=deck_id: self._beat_indicator_playback(target_deck),
+                    phrase_bars=self.cfg.get("vdj_phrase_bars", 16),
+                    on_phrase_bars_changed=self._set_phrase_bars,
+                )
+                indicator.pack(side="left", padx=(6, 0))
+                self.beat_bar_indicators[deck_id] = indicator
         if self.player_mode:
             self.player_transport_var = tk.StringVar(value="PLAY")
             self.player_transport_btn = ttk.Button(
@@ -5545,6 +5895,14 @@ class SectionBarOverlay(tk.Toplevel):
                 width=7,
             )
             self.player_transport_btn.pack(side="left", padx=(8, 0))
+            indicator = BeatBarIndicator(
+                audition_bar,
+                playback_provider=lambda: self._beat_indicator_playback(1),
+                phrase_bars=self.cfg.get("vdj_phrase_bars", 16),
+                on_phrase_bars_changed=self._set_phrase_bars,
+            )
+            indicator.pack(side="left", padx=(6, 0))
+            self.beat_bar_indicators[1] = indicator
             audio_transport = ttk.Frame(audition_bar, style="TFrame")
             audio_transport.pack(side="left", padx=(8, 0))
             self.player_mute_btn = RoundedButton(
@@ -6528,6 +6886,40 @@ class SectionBarOverlay(tk.Toplevel):
                 text=f"Deck {deck_id} · {'PAUSE' if state and state.get('playing') else 'PLAY'}"
             )
 
+    def _set_phrase_bars(self, phrase_bars):
+        self.cfg["vdj_phrase_bars"] = int(phrase_bars)
+        save_config(self.cfg)
+
+    def _beat_indicator_playback(self, deck_id):
+        state = next(
+            (
+                item
+                for item in self.vdj_states
+                if int(item.get("deck", 0)) == int(deck_id)
+            ),
+            None,
+        )
+        track = state.get("track") if state else None
+        if self.player_mode:
+            position = self._local_player_position()
+            playing = bool(self.local_player_playing)
+            rate = 1.0 if playing else 0.0
+        else:
+            position = self._display_position(state) if state else 0.0
+            playing = bool(state and state.get("playing"))
+            rate = state.get("velocity", 1.0) if state and playing else 0.0
+        return (
+            position,
+            track.get("bpm", 0.0) if isinstance(track, dict) else 0.0,
+            None,
+            playing,
+            rate,
+        )
+
+    def _refresh_beat_bar_indicators(self):
+        for deck_id, indicator in self.beat_bar_indicators.items():
+            indicator.set_playback(*self._beat_indicator_playback(deck_id))
+
     def _animate_playheads(self):
         if not self.winfo_exists():
             return
@@ -6548,9 +6940,10 @@ class SectionBarOverlay(tk.Toplevel):
             if not self.audition.get("paused") and time.monotonic() - audition_started >= audition_seconds:
                 self.stop_cue_audition()
         self._refresh_live_deck_play_buttons()
+        if self.player_mode and self.vdj_states:
+            self._tick_local_player()
+        self._refresh_beat_bar_indicators()
         if (self.player_mode or self.vdj_sync_var.get()) and self.vdj_states:
-            if self.player_mode:
-                self._tick_local_player()
             needs_view_redraw = False
             for state in self.vdj_states:
                 geometry = self.playhead_geometry.get(state.get("deck"))
@@ -8977,6 +9370,26 @@ class StandaloneDualDeckPlayer(tk.Toplevel):
         ttk.Button(audition_row, text="Preview", command=lambda s=side: self.start_deck_audition(s)).pack(side="left", padx=(3, 0))
         ttk.Button(audition_row, text="▶", width=3, command=lambda s=side: self.step_deck_audition(s, 1)).pack(side="left", padx=(3, 0))
         ttk.Button(audition_row, text="Stop", command=lambda s=side: self.stop_deck_audition(s)).pack(side="left", padx=(3, 0))
+        beat_bar_indicator = BeatBarIndicator(
+            outer_frame,
+            width=128,
+            height=70,
+            playback_provider=lambda s=side: self._beat_indicator_playback(s),
+            phrase_bars=16,
+            compact=True,
+        )
+
+        def position_beat_bar_indicator(_event=None):
+            pitch_left = pitch_controls.winfo_rootx()
+            if pitch_left <= 0:
+                target_x = max(0, outer_frame.winfo_width() - 311)
+            else:
+                target_x = pitch_left - outer_frame.winfo_rootx() - 132
+            beat_bar_indicator.place(x=max(0, target_x), y=8)
+
+        outer_frame.bind("<Configure>", position_beat_bar_indicator, add="+")
+        outer_frame.after_idle(position_beat_bar_indicator)
+        outer_frame.after(100, position_beat_bar_indicator)
         cue_panel = ttk.Frame(frame, style="Card.TFrame")
         cue_panel.pack(fill="both", expand=True, pady=(0, 8))
         cue_panel.rowconfigure(0, weight=1)
@@ -8985,14 +9398,16 @@ class StandaloneDualDeckPlayer(tk.Toplevel):
             "track": track, "play_var": play_var, "position_var": position_var,
             "position_scale": position_scale, "time_var": time_var, "speed_var": speed_var,
             "source_var": source_var, "window_var": window_var, "cue_index": 0,
-            "volume_var": volume_var, "volume_text": volume_text, "play_button": play_button,
-            "mute_button": mute_button,
+            "volume_var": volume_var, "volume_text": volume_text, "volume_pill": volume_pill,
+            "play_button": play_button, "mute_button": mute_button,
             "artwork_ref": artwork_ref,
             "artwork_label": artwork_label,
             "vu_meter": vu_meter,
+            "beat_bar_indicator": beat_bar_indicator,
             "cue_panel": cue_panel,
             "pitch_var": pitch_var,
             "pitch_text_var": pitch_text_var,
+            "pitch_controls": pitch_controls,
             "pitch_slider": pitch_slider,
             "pitch_locked_var": pitch_locked_var,
             "pitch_lock_button": pitch_lock_button,
@@ -9003,7 +9418,22 @@ class StandaloneDualDeckPlayer(tk.Toplevel):
         artwork_label.lift()
         vu_meter.tk.call("raise", vu_meter._w)
         pitch_controls.lift()
+        beat_bar_indicator.tk.call("raise", beat_bar_indicator._w)
         frame.bind("<Button-1>", lambda _event, s=side: setattr(self, "focused_deck", s))
+
+    def _beat_indicator_playback(self, side):
+        engine = self.engines.get(side)
+        state = self.deck_vars.get(side)
+        if engine is None or state is None:
+            return None
+        track = state.get("track")
+        return (
+            engine.current_position(),
+            track.get("bpm", 0.0) if isinstance(track, dict) else 0.0,
+            None,
+            bool(engine.playing),
+            engine.speed if engine.playing else 0.0,
+        )
 
     @staticmethod
     def _track_cues(track):

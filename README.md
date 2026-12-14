@@ -1,4 +1,4 @@
-# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.6![logo](docs/images/logo.png)
+# AI DJ Auto-Cue (VirtualDJ & Serato) v2.0.7![logo](docs/images/logo.png)
 
 
 ![cue generator first](docs/images/cue-generator%20first.png)
@@ -10,7 +10,7 @@ AI DJ Auto-Cue takes a local music file or folder, analyzes each track with an A
 
 ## Downloads and Installation Modes
   **[Download the latest release](https://github.com/peter2k7/AI-DJ-AutoCue/releases/latest)**  
-  **[Download the v2.0.6 illustrated PDF User Manual](AI-DJ-AutoCue-User-Manual-v2.0.6.pdf)**
+  **[Download the v2.0.7 illustrated PDF User Manual](docs/AI-DJ-AutoCue-User-Manual-v2.0.7.pdf)**
   - **Windows Accelerated bootstrap (recommended):** Download `AI-DJ-AutoCue-Windows-Accelerated.exe` and run it. On NVIDIA it installs or reuses CUDA; on AMD/Intel it installs or reuses DirectML. First launch creates `C:\vdj-ai` and downloads Python 3.12, PyTorch/accelerator packages, FFmpeg, mpv, and the remaining dependencies (roughly **4 GB**). Later launches reuse the healthy runtime and only refresh the bundled app/model files.
   - **Windows NVIDIA CUDA source:** Download `AI-DJ-AutoCue-Windows-CUDA-Source.7z`, extract it with 7-Zip, run `install.bat` once, then launch with `run.bat` if you prefer the original manual setup.
   - **Windows GPU standalone:** Download `AI-DJ-AutoCue-Windows-GPU-Standalone.zip`, extract it, and run `AI-DJ-AutoCue-GPU.exe`. This self-contained build uses the DirectML Turbo GPU path and does not require Python.
@@ -62,8 +62,8 @@ Please review each upstream project's license and third-party terms before redis
 - **Bounded Runtime Caches:** Decoded-audio and waveform LRU caches are capped at 512 MiB / 6 audio tracks and 4 MiB / 64 waveforms. Completed cache memory is measured and queued work is cancelled during eviction. **Diagnostics → Clear Caches** frees audio/waveform data immediately while keeping loaded AI/stem models intact.
 - **Cue Confidence Indicators:** TurboCueNet combines section-class probabilities with boundary probabilities for each cue; the spectral fallback uses clearly marked transition-strength estimates. Results show average confidence and low-confidence counts, while the overlay highlights cues below 65% in amber and displays per-cue percentages. Models that do not expose probabilities show `—` rather than a fabricated score; manually added cues are marked as verified.
 - **Undo, Redo & Backup History:** VirtualDJ database and rekordbox XML cue writes are saved as before/after transactions in `ai_autocue_backups`, with up to 30 persistent transactions. The Results & Review tab provides Undo, Redo, and a history browser that survives app restarts. Serato writes remain intentionally outside file rollback because a full recovery would require copying and restoring the original audio file.
-- **Section-Bar Companion Overlay:** Open compact timelines with real waveform detail and smoothly moving playheads. Waveform columns are adaptively downsampled by rendered width/DPI, and Modern glow uses one to three layers based on lane width while static scenes remain cached and moved during playback. Select a marker for keyboard nudging, drag/rename it, assign a pad slot, or choose a per-cue color. Manual edits require **Save**; Auto Turbo/system synchronization remains immediate.
-- **Transition Assistant & Standalone Dual Decks:** Compare two VirtualDJ decks live, or choose two local files, using BPM compatibility, Camelot/key distance, cue roles, and phrase alignment. The standalone launcher starts two independent mpv playback engines with play/pause, seeking, 12 cue pads per deck, BPM sync B→A, speed reset, and an equal-power A/B crossfader. This is a lightweight preview/mashup tool; VirtualDJ remains the full club mixer.
+- **Section-Bar Companion Overlay:** Open compact timelines with real waveform detail and smoothly moving playheads. Waveform columns are adaptively downsampled by rendered width/DPI, and Modern glow uses one to three layers based on lane width while static scenes remain cached and moved during playback. Select a marker for keyboard nudging, drag/rename it, assign a pad slot, or choose a per-cue color. Manual edits require **Save**; Auto Turbo/system synchronization remains immediate. Standalone and VirtualDJ Live panes include four synchronized beat LEDs plus total-beat, `bar.beat`, and phrase counters; click the phrase button to cycle 4, 8, 16, or 32 bars.
+- **Transition Assistant & Standalone Dual Decks:** Compare two VirtualDJ decks live, or choose two local files, using BPM compatibility, Camelot/key distance, cue roles, and phrase alignment. The standalone launcher starts two independent mpv playback engines with play/pause, seeking, 12 cue pads per deck, BPM sync B→A, speed reset, and an equal-power A/B crossfader. Each deck has a compact live beat/bar/phrase counter with four beat LEDs and a 4/8/16/32-bar phrase button. This is a lightweight preview/mashup tool; VirtualDJ remains the full club mixer.
 - **Cue Audition Mode:** In the cue player, live overlay, or either standalone dual-deck side, audition Current, AI, or Existing VDJ cues in 4/6/8-second before/after windows. Up/Down switches the selected cue, Space starts preview, playback stops at the window boundary, and the comparison label shows AI versus existing cue timing and delta without reloading the track.
 - **Auto-Cue Health Check:** Every analyzed result is checked for missing Trim/Outro, overlapping or unusually close cues, invalid/duplicate pad slots, repeated labels, off-grid cues, and low-confidence cues. Results show PASS/WARN/ERROR with detailed findings. ERROR blocks export/save; warnings require explicit confirmation before approval or manual Save.
 - **Watched DJ Libraries:** Add one or more local music folders and let the app poll for audio files. The initial scan queues every existing, not-yet-processed track and establishes a baseline; later additions/changes are queued automatically. Auto-process is optional, jobs hand off one file at a time to the normal resume-aware worker, and changed completed tracks are only requeued when **Overwrite** is enabled.
@@ -218,7 +218,7 @@ The queue is a persistent, sortable table of every completed, pending, failed, s
 
 ### 3. Cue Editor
 
-![Cue Editor page](docs/images/cue-editor.png)
+![Cue Editor page](docs/images/cue-editor updated.png)
 
 This page controls live cue overlays, standalone cue playback, deck synchronization, and player pop-out behavior.
 
@@ -227,7 +227,8 @@ This page controls live cue overlays, standalone cue playback, deck synchronizat
 - The VirtualDJ connection card exposes deck count, layout, port, bearer token, active polling rate, zoom, opacity, FPS, waveform style, visual scale, and readability mode.
 - **Standard**, **High Readability**, and **DJ Booth** alter the timeline for normal, close inspection, or arm’s-length viewing.
 - Editors support marker selection, drag or nudge edits, pad-slot reassignment, per-cue colors, Save/Revert, beat-grid snapping, and beat marks.
-- The standalone and live cue players provide play/pause, seeking, volume, cue audition, and 4/6/8-second before/after preview windows. `Up` / `Down` moves cues and `Space` starts audition.
+- The standalone and VirtualDJ Live cue players provide play/pause, seeking, volume, cue audition, and 4/6/8-second before/after preview windows. `Up` / `Down` moves cues and `Space` starts audition.
+- Both Cue Editor players include four VirtualDJ-style beat LEDs and live **BEAT**, **BAR**, and **PHR** counters. `BAR` uses `bar.beat` notation, so beat 5 is `1.1`, beat 8 is `1.4`, and beat 9 is `2.1`. Click the **Phrase** button to cycle phrase lengths through 4, 8, 16, and 32 bars; LEDs are green during the first half of the selected phrase and red during the second half. The counters follow playback from the song start.
 
 ### 4. Local Stem Drop
 
@@ -263,6 +264,7 @@ The assistant compares outgoing and incoming tracks and ranks mix opportunities.
 - Analysis combines BPM compatibility, Camelot/key distance, cue roles, phrase alignment, and timing.
 - The results table exposes outgoing and incoming cue pairs, compatibility score, and recommendation.
 - A/B waveforms show section and cue positions. The embedded dual-deck player or standalone window allows both tracks to be played, sought, auditioned, pitch-controlled, and crossfaded.
+- Each deck includes a compact live counter beside the pitch controls: four beat LEDs, continuous beat count, `bar.beat` position, phrase number, and a clickable 4/8/16/32-bar phrase-length button. The green/red LED phase makes the first and second halves of the selected phrase visible at a glance.
 - **Sync B → A** matches pitch/tempo, while the crossfader supports smooth blend and fast cut contours.
 
 ### 7. Training & Fine-Tune

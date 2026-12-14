@@ -133,6 +133,90 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             self.assertTrue(cuda_launcher.runtime_is_suitable("cuda"))
             self.assertFalse(cuda_launcher.runtime_is_suitable("directml"))
 
+    def test_beat_bar_position_tracks_four_beat_grid(self):
+        beat = 0.5
+        self.assertEqual(app._beat_bar_position(0.0, 120.0, 0.0), (1, 1))
+        self.assertEqual(app._beat_bar_position(3 * beat, 120.0, 0.0), (1, 4))
+        self.assertEqual(app._beat_bar_position(4 * beat, 120.0, 0.0), (2, 1))
+
+    def test_beat_bar_position_honors_grid_anchor(self):
+        self.assertEqual(app._beat_bar_position(3.0, 120.0, 1.0), (2, 1))
+        self.assertEqual(app._beat_bar_position(0.5, 120.0, 1.0), (1, 1))
+
+    def test_song_bar_counter_groups_selected_bar_phrases(self):
+        self.assertEqual(app._phrase_position(1, 4), (1, 1))
+        self.assertEqual(app._phrase_position(4, 4), (1, 4))
+        self.assertEqual(app._phrase_position(5, 4), (2, 1))
+        self.assertEqual(app._phrase_position(8, 8), (1, 8))
+        self.assertEqual(app._phrase_position(9, 8), (2, 1))
+        self.assertEqual(app._phrase_position(17, 16), (2, 1))
+        self.assertEqual(app._phrase_position(33, 32), (2, 1))
+
+    def test_bar_counter_uses_bar_dot_beat_notation(self):
+        self.assertEqual(app._bar_count_text(1), "0.1")
+        self.assertEqual(app._bar_count_text(4), "0.4")
+        self.assertEqual(app._bar_count_text(5), "1.1")
+        self.assertEqual(app._bar_count_text(8), "1.4")
+        self.assertEqual(app._bar_count_text(9), "2.1")
+        self.assertEqual(app._bar_count_text(82), "20.2")
+
+    def test_player_bar_counters_start_at_song_zero(self):
+        overlay = types.SimpleNamespace(
+            vdj_states=[{
+                "deck": 1,
+                "track": {"bpm": 120.0, "grid_anchor": 64.0},
+                "playing": True,
+            }],
+            player_mode=True,
+            local_player_playing=True,
+            _local_player_position=lambda: 4.0,
+        )
+        playback = app.SectionBarOverlay._beat_indicator_playback(overlay, 1)
+        self.assertEqual(playback[:3], (4.0, 120.0, None))
+        self.assertEqual(app._beat_bar_position(playback[0], playback[1], playback[2]), (3, 1))
+
+    def test_dual_deck_counter_uses_deck_engine_timing(self):
+        engine = types.SimpleNamespace(
+            current_position=lambda: 8.0,
+            playing=True,
+            speed=1.06,
+        )
+        player = types.SimpleNamespace(
+            engines={"a": engine},
+            deck_vars={"a": {"track": {"bpm": 128.0}}},
+        )
+        playback = app.StandaloneDualDeckPlayer._beat_indicator_playback(player, "a")
+        self.assertEqual(playback, (8.0, 128.0, None, True, 1.06))
+
+    def test_beat_bar_position_rejects_unusable_bpm(self):
+        self.assertIsNone(app._beat_bar_position(10.0, 0.0, 0.0))
+        self.assertIsNone(app._beat_bar_position(10.0, "unknown", 0.0))
+
+    def test_beat_indicator_advances_between_stale_player_updates(self):
+        indicator = types.SimpleNamespace(
+            _last_state=None,
+            _base_position=0.0,
+            _sampled_at=0.0,
+            _bpm=0.0,
+            _grid_anchor=None,
+            _playing=False,
+            _rate=0.0,
+            _last_input_position=None,
+            _draw=lambda: None,
+        )
+        indicator._refresh_phase = lambda: app.BeatBarIndicator._refresh_phase(indicator)
+        with mock.patch.object(app.time, "monotonic", return_value=1.0):
+            app.BeatBarIndicator.set_playback(indicator, 0.0, 120.0, 0.0, True, 0.0)
+        self.assertEqual(indicator._last_state, ((1, 1), True))
+        with mock.patch.object(app.time, "monotonic", return_value=1.6):
+            app.BeatBarIndicator.set_playback(indicator, 0.0, 120.0, 0.0, True, 0.0)
+        self.assertEqual(indicator._last_state, ((1, 2), True))
+
+    def test_seventeenth_song_bar_starts_second_phrase(self):
+        phase = app._beat_bar_position(32.0, 120.0)
+        self.assertEqual(phase, (17, 1))
+        self.assertEqual(app._phrase_position(phase[0]), (2, 1))
+
     def test_inject_xml_replaces_only_cues_and_preserves_other_poi(self):
         xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
         updated, count = app.inject_xml(xml, r"\Music\mix.mp3", [(1.25, "Intro", "#00FF66"), (8.5, "Drop", "#FF3300")])
