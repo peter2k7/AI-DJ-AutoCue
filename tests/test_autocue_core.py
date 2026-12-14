@@ -160,6 +160,13 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertEqual(app._bar_count_text(9), "2.1")
         self.assertEqual(app._bar_count_text(82), "20.2")
 
+    def test_phrase_progress_advances_by_beat_and_resets(self):
+        self.assertAlmostEqual(app._phrase_progress(1, 8), 1 / 32)
+        self.assertAlmostEqual(app._phrase_progress(16, 8), 0.5)
+        self.assertAlmostEqual(app._phrase_progress(17, 8), 17 / 32)
+        self.assertAlmostEqual(app._phrase_progress(32, 8), 1.0)
+        self.assertAlmostEqual(app._phrase_progress(33, 8), 1 / 32)
+
     def test_player_bar_counters_start_at_song_zero(self):
         overlay = types.SimpleNamespace(
             vdj_states=[{

@@ -841,6 +841,17 @@ def _bar_count_text(total_beats):
     return f"{bar}.{beat}"
 
 
+def _phrase_progress(total_beats, phrase_bars):
+    try:
+        total_beats = max(1, int(total_beats))
+        phrase_bars = max(1, int(phrase_bars))
+    except (TypeError, ValueError):
+        return 0.0
+    phrase_beats = phrase_bars * 4
+    phrase_beat = (total_beats - 1) % phrase_beats + 1
+    return phrase_beat / phrase_beats
+
+
 class BeatBarIndicator(tk.Canvas):
     def __init__(
         self,
@@ -926,6 +937,47 @@ class BeatBarIndicator(tk.Canvas):
         self._draw()
         if callable(self.on_phrase_bars_changed):
             self.on_phrase_bars_changed(selected)
+
+    @staticmethod
+    def _rounded_perimeter_points(x0, y0, x1, y1, radius, progress):
+        radius = max(0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        progress = max(0.0, min(1.0, float(progress)))
+        points = []
+
+        def add(x, y):
+            point = (round(x, 2), round(y, 2))
+            if not points or points[-1] != point:
+                points.append(point)
+
+        def line(start, end, steps=8):
+            for index in range(steps):
+                ratio = index / float(steps)
+                add(
+                    start[0] + (end[0] - start[0]) * ratio,
+                    start[1] + (end[1] - start[1]) * ratio,
+                )
+
+        def arc(center_x, center_y, start_angle, end_angle, steps=10):
+            for index in range(steps):
+                angle = math.radians(start_angle + (end_angle - start_angle) * index / steps)
+                add(
+                    center_x + math.cos(angle) * radius,
+                    center_y + math.sin(angle) * radius,
+                )
+
+        top_start = ((x0 + x1) / 2.0, y0)
+        line(top_start, (x1 - radius, y0), 14)
+        arc(x1 - radius, y0 + radius, -90, 0)
+        line((x1, y0 + radius), (x1, y1 - radius), 12)
+        arc(x1 - radius, y1 - radius, 0, 90)
+        line((x1 - radius, y1), (x0 + radius, y1), 14)
+        arc(x0 + radius, y1 - radius, 90, 180)
+        line((x0, y1 - radius), (x0, y0 + radius), 12)
+        arc(x0 + radius, y0 + radius, 180, 270)
+        line((x0 + radius, y0), top_start, 14)
+        add(*top_start)
+        visible = max(2, int(math.ceil(len(points) * progress)))
+        return points[:visible]
 
     def _rounded_rect(self, x0, y0, x1, y1, radius, **kwargs):
         radius = max(0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
@@ -1020,6 +1072,24 @@ class BeatBarIndicator(tk.Canvas):
                 fill=THEME["entry"],
                 outline=THEME["border"],
                 width=1,
+            )
+        if phase is not None:
+            total_beat = (phase[0] - 1) * 4 + phase[1]
+            progress = _phrase_progress(total_beat, self.phrase_bars)
+            progress_color = "#39D98A" if phrase_bar <= self.phrase_bars / 2 else "#FF3B4F"
+            self.create_line(
+                *BeatBarIndicator._rounded_perimeter_points(
+                    2,
+                    2,
+                    width - 2,
+                    height - 2,
+                    12,
+                    progress,
+                ),
+                fill=progress_color,
+                width=2,
+                capstyle="round",
+                joinstyle="round",
             )
         if self.compact:
             led_width = 14
