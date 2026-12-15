@@ -230,7 +230,7 @@ This page controls live cue overlays, standalone cue playback, deck synchronizat
 - The standalone and VirtualDJ Live cue players provide play/pause, seeking, volume, cue audition, and 4/6/8-second before/after preview windows. `Up` / `Down` moves cues and `Space` starts audition.
 - Both Cue Editor players include four VirtualDJ-style beat LEDs and live **BEAT**, **BAR**, and **PHR** counters. `BAR` uses `bar.beat` notation, so beat 5 is `1.1`, beat 8 is `1.4`, and beat 9 is `2.1`. Click the **Phrase** button to cycle phrase lengths through 4, 8, 16, and 32 bars; LEDs are green during the first half of the selected phrase and red during the second half. A colored line moves clockwise around the counter perimeter on every beat and resets when the selected phrase completes. The counters follow playback from the song start.
 - The **Cue Add** switch chooses right-click cue insertion behavior: the **Left / off** position creates the new named region to the left of the click, while **Right / on** creates it from the click toward the right. The selected side is saved with the editor settings.
-- **Analyze Phrasing** examines local audio, BPM, beat phase, energy, spectral onset, repetition, and existing cue alignment to score 4/8/16/32-bar phrase structures. It overlays suggested phrase/drop boundaries and can add the strongest Drop candidates as pending cues for review; it never silently rewrites the track's cues.
+- **Analyze Phrasing** examines local audio, BPM, beat phase, energy, spectral onset, repetition, and existing cue alignment to score 4/8/16/32-bar phrase structures. It overlays suggested phrase/drop boundaries and can add the strongest Drop candidates as pending cues for review; it never silently rewrites the track's cues. Each phrase boundary uses one centered red upward-facing marker below the waveform, opposite cue heads. Boundaries repeat every 4/8/16/32 selected bars and stay exactly on VirtualDJ's beatgrid plus any detected phrase offset.
 - **Remove Trim** exports a new audio file with everything before the track's Trim cue removed. The original stays unchanged; cues, durations, beatgrid anchor, and supported embedded Serato cue metadata are shifted to the new zero point. Standalone Cue Player automatically loads the trimmed result; VirtualDJ Live keeps the live deck unchanged and saves the new local file for later use.
 
 ### 4. Local Stem Drop
@@ -240,7 +240,7 @@ This page controls live cue overlays, standalone cue playback, deck synchronizat
 This dedicated page separates stems for one or more local files without running a full cue scan.
 
 - Choose a destination folder and select VirtualDJ 5-stem, 4-stem MP3, or both output formats.
-- Add files with the picker or drag authorized local audio files into the drop target.
+- Add files with the picker or drag authorized local audio files into the drop target. Local Stem Drop registers all native drag formats and accepts local tracks dragged from the VirtualDJ browser through file paths, file URIs, or exact title/artist matches; ambiguous or streaming-only items are rejected with a clear log message.
 - VirtualDJ output creates native 5-stream `.vdjstems` sidecars. Universal output creates `vocals.mp3`, `drums.mp3`, `bass.mp3`, and `melody.mp3` below a track-named folder.
 - Existing exports are reused unless **Overwrite existing** is selected.
 

@@ -25,6 +25,7 @@ import threading
 import time
 import types
 import ctypes
+from ctypes import wintypes
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -167,10 +168,91 @@ except Exception:
     _ort = None
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    from tkinterdnd2 import DND_ALL, DND_FILES, TkinterDnD
+    try:
+        from tkinterdnd2 import DND_TEXT
+    except ImportError:
+        DND_TEXT = "DND_Text"
 except Exception:
+    DND_ALL = None
     DND_FILES = None
+    DND_TEXT = None
     TkinterDnD = None
+
+
+_LOCAL_AUDIO_SUFFIXES = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a", ".aac", ".ogg")
+
+
+def _drop_payload_fragments(drop_data, splitlist=None):
+    original_text = None if isinstance(drop_data, (tuple, list)) else str(drop_data)
+    if isinstance(drop_data, (tuple, list)):
+        raw_items = [str(item) for item in drop_data]
+    else:
+        raw_items = []
+        if splitlist is not None:
+            try:
+                raw_items = [str(item) for item in splitlist(str(drop_data))]
+            except (tk.TclError, TypeError, ValueError):
+                raw_items = []
+        if not raw_items:
+            raw_items = [str(drop_data)]
+    fragments = []
+    for raw_item in raw_items:
+        values = [raw_item]
+        stripped = raw_item.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+                values = [
+                    str(value)
+                    for value in (
+                        decoded if isinstance(decoded, list) else decoded.values()
+                    )
+                    if isinstance(value, (str, int, float))
+                ] or values
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        for value in values:
+            fragments.extend(
+                fragment.strip()
+                for fragment in re.split(r"[\r\n\0]+", str(value))
+                if fragment.strip()
+            )
+        raw_fragment = raw_item.strip().strip("{}")
+        if raw_fragment and raw_fragment not in fragments:
+            fragments.append(raw_fragment)
+    if original_text is not None:
+        original_fragment = original_text.strip().strip("{}")
+        if original_fragment and original_fragment not in fragments:
+            fragments.append(original_fragment)
+    return fragments
+
+
+def _local_audio_path_candidates(payload):
+    value = str(payload).strip().strip("{}\"'")
+    decoded = urllib.parse.unquote(value)
+    candidates = []
+    if decoded.lower().startswith("file:"):
+        parsed = urllib.parse.urlparse(decoded)
+        path = urllib.request.url2pathname(parsed.path or parsed.netloc)
+        if os.name == "nt" and re.match(r"^[\\/][A-Za-z]:[\\/]", path):
+            path = path[1:]
+        candidates.append(path)
+    candidates.append(decoded)
+    path_pattern = re.compile(
+        r"(?i)(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\r\n\"']*?\.(?:mp3|flac|aif|aiff|wav|m4a|aac|ogg))"
+    )
+    candidates.extend(path_pattern.findall(decoded))
+    uri_pattern = re.compile(
+        r"(?i)(file://[^\r\n\"']*?\.(?:mp3|flac|aif|aiff|wav|m4a|aac|ogg))"
+    )
+    for uri in uri_pattern.findall(decoded):
+        parsed = urllib.parse.urlparse(urllib.parse.unquote(uri))
+        path = urllib.request.url2pathname(parsed.path or parsed.netloc)
+        if os.name == "nt" and re.match(r"^[\\/][A-Za-z]:[\\/]", path):
+            path = path[1:]
+        candidates.append(path)
+    return list(dict.fromkeys(str(item).strip().strip("{}\"'") for item in candidates if str(item).strip()))
 
 
 def _widget_background(widget):
@@ -850,6 +932,33 @@ def _phrase_progress(total_beats, phrase_bars):
     phrase_beats = phrase_bars * 4
     phrase_beat = (total_beats - 1) % phrase_beats + 1
     return phrase_beat / phrase_beats
+
+
+def _phrase_boundary_time(phrase_number, phrase_bars, bpm, grid_anchor, offset_bars=0):
+    try:
+        phrase_number = int(phrase_number)
+        phrase_bars = max(1, int(phrase_bars))
+        bpm = float(bpm)
+        grid_anchor = float(grid_anchor)
+        offset_bars = int(offset_bars)
+    except (TypeError, ValueError):
+        return 0.0
+    if not 30.0 <= bpm <= 300.0:
+        return float(grid_anchor)
+    return grid_anchor + (offset_bars + phrase_number * phrase_bars) * 4.0 * 60.0 / bpm
+
+
+def _phrase_grid_marker(beat_number, phrase_bars, offset_bars=0):
+    try:
+        phrase_bars = max(1, int(phrase_bars))
+        beat_number = int(beat_number)
+        offset_bars = int(offset_bars)
+    except (TypeError, ValueError):
+        return False, 0
+    relative = beat_number - offset_bars * 4
+    if relative % (phrase_bars * 4) != 0:
+        return False, 0
+    return True, relative // (phrase_bars * 4) + 1
 
 
 class BeatBarIndicator(tk.Canvas):
@@ -7437,6 +7546,7 @@ class SectionBarOverlay(tk.Toplevel):
             indicator.phrase_bars_var.set(str(phrase_bars))
             indicator._draw()
         save_config(self.cfg)
+        self.draw()
 
     def analyze_current_phrasing(self):
         track = self._trim_action_track()
@@ -9634,6 +9744,68 @@ class SectionBarOverlay(tk.Toplevel):
                         outline="",
                     )
         beats_mode = self.cfg.get("vdj_waveform_style", "Centered") == "Beats"
+        try:
+            phrase_bars = max(4, min(32, int(self.cfg.get("vdj_phrase_bars", 16))))
+        except (TypeError, ValueError):
+            phrase_bars = 16
+        phrase_offset_bars = (
+            int(phrasing.get("offset_bars", 0))
+            if isinstance(phrasing, dict)
+            else 0
+        )
+        if 30.0 <= bpm <= 300.0:
+            beat_seconds = 60.0 / bpm
+            phrase_anchor = float(grid_anchor) if grid_anchor is not None else 0.0
+            phrase_seconds = phrase_bars * 4.0 * beat_seconds
+            phrase_number = int(math.floor(
+                (render_start - (phrase_anchor + phrase_offset_bars * 4.0 * beat_seconds))
+                / max(phrase_seconds, 0.001)
+            )) - 1
+            marker_tip_y = bottom - 12
+            marker_base_y = bottom - 2
+            marker_half_width = 5
+            while True:
+                phrase_time = _phrase_boundary_time(
+                    phrase_number,
+                    phrase_bars,
+                    bpm,
+                    phrase_anchor,
+                    phrase_offset_bars,
+                )
+                if phrase_time > render_end:
+                    break
+                if phrase_time >= render_start:
+                    phrase_x = bar_x0 + ((phrase_time - view_start) / view_duration) * bar_width
+                    self.canvas.create_line(
+                        phrase_x,
+                        top - 1,
+                        phrase_x,
+                        bottom + 1,
+                        fill="#3EC7FF",
+                        width=2,
+                        dash=(6, 3),
+                    )
+                    self.canvas.create_polygon(
+                        phrase_x,
+                        marker_tip_y,
+                        phrase_x - marker_half_width,
+                        marker_base_y,
+                        phrase_x + marker_half_width,
+                        marker_base_y,
+                        fill="#FF3B4F",
+                        outline="#FFFFFF",
+                        width=1,
+                    )
+                    if phrase_seconds / max(view_duration, 0.001) * bar_width >= 34 and phrase_number >= 0:
+                        self.canvas.create_text(
+                            min(bar_x1 - 18, phrase_x + 11),
+                            top - 5,
+                            anchor="sw",
+                            text=f"P{phrase_number + 1:02d}",
+                            fill="#7DD3FC",
+                            font=("Segoe UI", 7, "bold"),
+                        )
+                phrase_number += 1
         if (beats_mode or self.cfg.get("vdj_beat_marks", True)) and 30.0 <= bpm <= 300.0 and grid_anchor is not None:
             beat_seconds = 60.0 / bpm
             beat_pixels = (beat_seconds / max(view_duration, 0.001)) * bar_width
@@ -9656,13 +9828,19 @@ class SectionBarOverlay(tk.Toplevel):
                         region_color = cues[cue_index][2]
                     x = bar_x0 + ((beat_time - view_start) / view_duration) * bar_width
                     is_bar = beat_number % 4 == 0
-                    line_options = {
-                        "fill": ("#8BCFFF" if is_bar else "#36546F") if beats_mode else self._beat_mark_color(region_color),
-                        "width": line_weight + (2 if is_bar else (1 if beats_mode else 0)),
-                    }
-                    if not is_bar:
-                        line_options["stipple"] = "gray50"
-                    self.canvas.create_line(x, top + 1, x, bottom - 1, **line_options)
+                    is_phrase_boundary, _phrase_number = _phrase_grid_marker(
+                        beat_number,
+                        phrase_bars,
+                        phrase_offset_bars,
+                    )
+                    if not is_phrase_boundary:
+                        line_options = {
+                            "fill": ("#8BCFFF" if is_bar else "#36546F") if beats_mode else self._beat_mark_color(region_color),
+                            "width": line_weight + (1 if beats_mode else 0),
+                        }
+                        if not is_bar:
+                            line_options["stipple"] = "gray50"
+                        self.canvas.create_line(x, top + 1, x, bottom - 1, **line_options)
                 beat_number += beat_stride
         if live_position is not None and view_start <= float(live_position) <= view_end:
             play_x = bar_x0 + ((float(live_position) - view_start) / view_duration) * bar_width
@@ -15866,13 +16044,22 @@ class AutoCueApp:
         self.root.bind("<Control-Shift-Right>", lambda _event: self.keyboard_step_cue(1))
         self.root.after(150, self._restore_main_layout)
         self.start_watch_thread()
+        self._vdj_external_drag_started_at = None
+        self._vdj_external_drag_last_poll = 0.0
+        self._vdj_external_drag_queue_count = 0
+        self.root.after(250, self._poll_virtualdj_browser_drag)
         if DND_FILES is not None:
             try:
-                self.root.drop_target_register(DND_FILES)
+                drop_types = [DND_FILES]
+                if DND_TEXT and DND_TEXT not in drop_types:
+                    drop_types.append(DND_TEXT)
+                if DND_ALL and DND_ALL not in drop_types:
+                    drop_types.append(DND_ALL)
+                self.root.drop_target_register(*drop_types)
                 self.root.dnd_bind("<<Drop>>", self.handle_root_file_drop)
-                self.stems_tab.drop_target_register(DND_FILES)
+                self.stems_tab.drop_target_register(*drop_types)
                 self.stems_tab.dnd_bind("<<Drop>>", self.handle_stem_file_drop)
-                self.stem_drop_target.drop_target_register(DND_FILES)
+                self.stem_drop_target.drop_target_register(*drop_types)
                 self.stem_drop_target.dnd_bind("<<Drop>>", self.handle_stem_file_drop)
             except tk.TclError:
                 pass
@@ -16812,34 +16999,201 @@ class AutoCueApp:
         return "break"
 
     def handle_stem_file_drop(self, event):
-        self.log("Local Stem Drop received a file-drop event.")
+        self.log(
+            "Local Stem Drop received drop: "
+            f"type={getattr(event, 'type', '')} "
+            f"types={getattr(event, 'types', ())} "
+            f"data={str(getattr(event, 'data', ''))[:300]!r}"
+        )
         self.queue_dropped_stem_files(event.data)
         return "break"
+
+    def _resolve_stem_drop_payload(self, payload):
+        candidates = _local_audio_path_candidates(payload)
+        for candidate in candidates:
+            path = os.path.normpath(candidate)
+            if os.path.isfile(path) and path.lower().endswith(_LOCAL_AUDIO_SUFFIXES):
+                return os.path.abspath(path)
+
+        query = str(payload).strip().strip("{}\"'")
+        query_key = query.casefold().strip()
+        query_compact = re.sub(r"[^a-z0-9]+", "", query_key)
+
+        def payload_matches(labels):
+            normalized = [str(label).casefold().strip() for label in labels if str(label).strip()]
+            if query_key in normalized:
+                return True
+            compact_labels = [re.sub(r"[^a-z0-9]+", "", value) for value in normalized]
+            return any(
+                len(label) >= 5
+                and (label in query_compact or query_compact in label)
+                for label in compact_labels
+            )
+
+        matched_paths = set()
+        known_tracks = list(getattr(self, "overlay_tracks", []) or [])
+        for item in known_tracks:
+            filepath = str(item.get("filepath", ""))
+            if not filepath or not os.path.isfile(filepath):
+                continue
+            title = str(item.get("title", ""))
+            artist = str(item.get("artist", ""))
+            labels = {
+                filepath.casefold(),
+                os.path.basename(filepath).casefold(),
+                os.path.splitext(os.path.basename(filepath))[0].casefold(),
+                title.casefold().strip(),
+                artist.casefold().strip(),
+                f"{artist} - {title}".casefold().strip(),
+                f"{title} - {artist}".casefold().strip(),
+            }
+            if payload_matches(labels):
+                matched_paths.add(os.path.abspath(filepath))
+
+        db_path = get_db_path()
+        if os.path.isfile(db_path):
+            try:
+                root = ET.parse(db_path).getroot()
+                drive = os.path.splitdrive(db_path)[0]
+                for song in root.findall("Song"):
+                    raw_path = song.get("FilePath", "")
+                    if not raw_path:
+                        continue
+                    full_path = (
+                        drive + raw_path
+                        if os.name == "nt" and raw_path.startswith("\\")
+                        else raw_path
+                    )
+                    if not os.path.isfile(full_path) or not full_path.lower().endswith(_LOCAL_AUDIO_SUFFIXES):
+                        continue
+                    tags = song.find("Tags")
+                    title = str(tags.get("Title", "") if tags is not None else "")
+                    artist = str(tags.get("Artist", "") if tags is not None else "")
+                    labels = {
+                        raw_path.casefold(),
+                        full_path.casefold(),
+                        os.path.basename(full_path).casefold(),
+                        os.path.splitext(os.path.basename(full_path))[0].casefold(),
+                        title.casefold().strip(),
+                        artist.casefold().strip(),
+                        f"{artist} - {title}".casefold().strip(),
+                        f"{title} - {artist}".casefold().strip(),
+                    }
+                    if payload_matches(labels):
+                        matched_paths.add(os.path.abspath(full_path))
+            except (ET.ParseError, OSError, ValueError):
+                pass
+
+        if len(matched_paths) == 1:
+            return next(iter(matched_paths))
+        if len(matched_paths) > 1:
+            raise ValueError(f"VirtualDJ drop matched multiple local files: {query}")
+        return None
+
+    def _poll_virtualdj_browser_drag(self):
+        if os.name != "nt":
+            return
+        delay = 80
+        try:
+            if not self.root.winfo_exists():
+                return
+            user32 = ctypes.windll.user32
+            pressed = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+            cursor = wintypes.POINT()
+            if not user32.GetCursorPos(ctypes.byref(cursor)):
+                self.root.after(delay, self._poll_virtualdj_browser_drag)
+                return
+            root_x = self.root.winfo_rootx()
+            root_y = self.root.winfo_rooty()
+            root_width = self.root.winfo_width()
+            root_height = self.root.winfo_height()
+            inside_app = (
+                root_x <= cursor.x <= root_x + root_width
+                and root_y <= cursor.y <= root_y + root_height
+            )
+            now = time.monotonic()
+            if pressed:
+                if not inside_app and self._vdj_external_drag_started_at is None:
+                    self._vdj_external_drag_started_at = now
+                    self._vdj_external_drag_queue_count = len(self.stem_queue)
+                self._vdj_external_drag_last_poll = now
+            elif self._vdj_external_drag_started_at is not None:
+                drag_duration = now - self._vdj_external_drag_started_at
+                self._vdj_external_drag_started_at = None
+                selected_tab = str(self.notebook.tab(self.notebook.select(), "text")).strip()
+                if (
+                    inside_app
+                    and drag_duration >= 0.12
+                    and selected_tab == "Local Stem Drop"
+                    and len(self.stem_queue) == self._vdj_external_drag_queue_count
+                    and is_virtualdj_running()
+                ):
+                    filepath = self._selected_virtualdj_browser_file()
+                    if filepath is not None:
+                        self.queue_dropped_stem_files([filepath])
+                        self.log(
+                            "Local Stem Drop captured a VirtualDJ browser drag: "
+                            + os.path.basename(filepath)
+                        )
+        except (AttributeError, OSError, tk.TclError):
+            pass
+        try:
+            self.root.after(delay, self._poll_virtualdj_browser_drag)
+        except tk.TclError:
+            return
+
+    def _selected_virtualdj_browser_file(self):
+        port = int(self.cfg.get("vdj_port", 80) or 80)
+        token = str(self.cfg.get("vdj_bearer", "") or "")
+        query = urllib.parse.urlencode({"script": 'get_browsed_song "fullpath"'})
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/query?{query}")
+        if token:
+            request.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(request, timeout=0.7) as response:
+                filepath = response.read().decode("utf-8", errors="replace").strip()
+        except (OSError, TimeoutError, ValueError, urllib.error.URLError, urllib.error.HTTPError):
+            return None
+        if not filepath or filepath.lower().startswith("error:"):
+            return None
+        filepath = os.path.normpath(filepath.strip("{}\"'"))
+        if os.path.isfile(filepath) and filepath.lower().endswith(_LOCAL_AUDIO_SUFFIXES):
+            return os.path.abspath(filepath)
+        return None
 
     def queue_dropped_stem_files(self, drop_data):
         self.log(
             "Local Stem Drop payload: "
             + repr(str(drop_data))[:500]
         )
-        if isinstance(drop_data, (tuple, list)):
-            payloads = [str(item) for item in drop_data]
-        else:
-            try:
-                payloads = list(self.root.tk.splitlist(drop_data))
-            except (tk.TclError, TypeError, ValueError):
-                payloads = [str(drop_data).strip("{}")]
-        supported = (".mp3", ".flac", ".aif", ".aiff", ".wav", ".m4a", ".aac", ".ogg")
+        payloads = _drop_payload_fragments(drop_data, self.root.tk.splitlist)
         added = 0
         rejected = []
         for payload in payloads:
-            path = os.path.normpath(str(payload))
-            if os.path.isfile(path) and path.lower().endswith(supported):
+            try:
+                path = self._resolve_stem_drop_payload(payload)
+            except ValueError as exc:
+                rejected.append(str(exc))
+                continue
+            if path is not None:
                 key = os.path.normcase(os.path.abspath(path))
                 if not any(os.path.normcase(os.path.abspath(existing)) == key for existing in self.stem_queue):
                     self.stem_queue.append(os.path.abspath(path))
                     added += 1
             else:
                 rejected.append(str(payload))
+        if added == 0 and rejected:
+            browser_file = self._selected_virtualdj_browser_file()
+            if browser_file is not None:
+                key = os.path.normcase(os.path.abspath(browser_file))
+                if not any(os.path.normcase(os.path.abspath(existing)) == key for existing in self.stem_queue):
+                    self.stem_queue.append(browser_file)
+                    added = 1
+                rejected.clear()
+                self.log(
+                    "Local Stem Drop resolved the VirtualDJ browser selection: "
+                    + os.path.basename(browser_file)
+                )
         self._refresh_stem_queue()
         if added:
             self.log(f"Stem queue: added {added} local audio file{'s' if added != 1 else ''}.")

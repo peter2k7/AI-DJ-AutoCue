@@ -170,6 +170,15 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertAlmostEqual(app._phrase_progress(32, 8), 1.0)
         self.assertAlmostEqual(app._phrase_progress(33, 8), 1 / 32)
 
+    def test_phrase_grid_markers_follow_selected_length_and_offset(self):
+        self.assertEqual(app._phrase_grid_marker(0, 8, 0), (True, 1))
+        self.assertEqual(app._phrase_grid_marker(4, 8, 0), (False, 0))
+        self.assertEqual(app._phrase_grid_marker(32, 8, 0), (True, 2))
+        self.assertEqual(app._phrase_grid_marker(4, 4, 1), (True, 1))
+        self.assertEqual(app._phrase_grid_marker(36, 4, 1), (True, 3))
+        self.assertAlmostEqual(app._phrase_boundary_time(0, 8, 120.0, 3.0), 3.0)
+        self.assertAlmostEqual(app._phrase_boundary_time(1, 8, 120.0, 3.0), 19.0)
+
     def test_added_cue_region_is_created_left_of_click(self):
         cues = [(0.0, "Intro", "#00FF00"), (30.0, "Verse", "#0000FF"), (60.0, "Chorus", "#FF0000")]
         updated, selected, duplicated = app._insert_cue_region_left(cues, 75.0, "Drop", "#FF8800")
@@ -226,6 +235,51 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertGreaterEqual(result["total_beats"], 16)
         self.assertIn(result["phrase_bars"], (4, 8, 16, 32))
         self.assertGreater(result["boundaries"], [])
+
+    def test_stem_drop_preserves_virtualdj_text_payload(self):
+        fragments = app._drop_payload_fragments(
+            "DJ Example - Exact Track",
+            lambda _value: ["DJ", "Example", "-", "Exact", "Track"],
+        )
+        self.assertIn("DJ Example - Exact Track", fragments)
+
+    def test_stem_drop_decodes_virtualdj_file_uri(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "Track With Spaces.mp3")
+            with open(path, "wb") as target:
+                target.write(b"audio")
+            from pathlib import Path
+
+            payload = Path(path).as_uri()
+            candidates = app._local_audio_path_candidates(payload)
+            self.assertIn(os.path.normpath(path), [os.path.normpath(item) for item in candidates])
+
+    def test_stem_drop_falls_back_to_selected_virtualdj_browser_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "Selected Song.mp3")
+            with open(path, "wb") as target:
+                target.write(b"audio")
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.__exit__.return_value = False
+            response.read.return_value = path.encode("utf-8")
+            instance = object.__new__(app.AutoCueApp)
+            instance.cfg = {"vdj_port": 80, "vdj_bearer": ""}
+            with mock.patch.object(app.urllib.request, "urlopen", return_value=response):
+                result = app.AutoCueApp._selected_virtualdj_browser_file(instance)
+            self.assertEqual(result, os.path.abspath(path))
+
+    def test_stem_drop_resolves_virtualdj_library_title(self):
+        instance = object.__new__(app.AutoCueApp)
+        instance.overlay_tracks = [{
+            "filepath": r"C:\Music\Exact Track.mp3",
+            "title": "Exact Track",
+            "artist": "DJ Example",
+        }]
+        with mock.patch.object(app.os.path, "isfile", return_value=True), \
+                mock.patch.object(app, "get_db_path", return_value=r"C:\Missing\database.xml"):
+            result = app.AutoCueApp._resolve_stem_drop_payload(instance, "VirtualDJ|DJ Example - Exact Track|local")
+        self.assertEqual(result, os.path.abspath(r"C:\Music\Exact Track.mp3"))
 
     def test_trim_shifts_cues_and_drops_pre_trim_points(self):
         cues = [(0.5, "Intro", "#00FF00"), (4.0, "Trim", "#FFFFFF"), (9.5, "Drop", "#FF0000")]
