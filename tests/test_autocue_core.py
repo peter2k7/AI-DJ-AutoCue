@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import os
 import sys
 import tempfile
@@ -7,6 +8,8 @@ import threading
 import types
 import unittest
 from unittest import mock
+
+import numpy as np
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -166,6 +169,90 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertAlmostEqual(app._phrase_progress(17, 8), 17 / 32)
         self.assertAlmostEqual(app._phrase_progress(32, 8), 1.0)
         self.assertAlmostEqual(app._phrase_progress(33, 8), 1 / 32)
+
+    def test_added_cue_region_is_created_left_of_click(self):
+        cues = [(0.0, "Intro", "#00FF00"), (30.0, "Verse", "#0000FF"), (60.0, "Chorus", "#FF0000")]
+        updated, selected, duplicated = app._insert_cue_region_left(cues, 75.0, "Drop", "#FF8800")
+        self.assertEqual(updated, [
+            (0.0, "Intro", "#00FF00"),
+            (30.0, "Verse", "#0000FF"),
+            (60.0, "Drop", "#FF8800"),
+            (75.0, "Chorus", "#FF0000"),
+        ])
+        self.assertEqual((selected, duplicated), (2, 2))
+        first, selected, duplicated = app._insert_cue_region_left(cues, 10.0, "Trim", "#FFFFFF")
+        self.assertEqual(first[:2], [(0.0, "Trim", "#FFFFFF"), (10.0, "Intro", "#00FF00")])
+        self.assertEqual((selected, duplicated), (0, 0))
+
+    def test_added_cue_region_can_be_created_right_of_click(self):
+        cues = [(0.0, "Intro", "#00FF00"), (30.0, "Verse", "#0000FF")]
+        updated, selected = app._insert_cue_region_right(cues, 15.0, "Drop", "#FF8800")
+        self.assertEqual(updated, [
+            (0.0, "Intro", "#00FF00"),
+            (15.0, "Drop", "#FF8800"),
+            (30.0, "Verse", "#0000FF"),
+        ])
+        self.assertEqual(selected, 1)
+
+    def test_phrase_scorer_prefers_repeating_eight_bar_boundaries(self):
+        beat_features = np.zeros((384, 6), dtype=np.float32)
+        beat_novelty = np.zeros(384, dtype=np.float32)
+        beat_novelty[32::32] = 1.0
+        for start in range(0, 384, 32):
+            beat_features[start:start + 16, 0] = 0.6
+            beat_features[start + 16:start + 32, 0] = 1.0
+        result = app._score_phrase_hypotheses(
+            beat_features,
+            beat_novelty,
+            bpm=120.0,
+            grid_anchor=0.0,
+            duration=192.0,
+            cue_times=[16.0, 32.0, 48.0],
+        )
+        self.assertEqual(result["phrase_bars"], 8)
+        self.assertIn(16.0, result["boundaries"])
+        self.assertTrue(result["alternates"])
+        self.assertTrue(all(0.0 <= item["confidence"] <= 1.0 for item in result["drops"]))
+
+    def test_phrase_analysis_returns_local_audio_structure(self):
+        import torch
+
+        sample_rate = 8000
+        samples = torch.arange(sample_rate * 8, dtype=torch.float32) / sample_rate
+        waveform = torch.sin(2.0 * math.pi * 220.0 * samples).view(1, -1) * 0.1
+        with mock.patch.object(app, "_raw_ffmpeg_decode", return_value=(waveform, sample_rate)):
+            result = app.analyze_track_phrasing("synthetic.wav", bpm=120.0, grid_anchor=0.0, cues=[])
+        self.assertEqual(result["bpm"], 120.0)
+        self.assertGreaterEqual(result["total_beats"], 16)
+        self.assertIn(result["phrase_bars"], (4, 8, 16, 32))
+        self.assertGreater(result["boundaries"], [])
+
+    def test_trim_shifts_cues_and_drops_pre_trim_points(self):
+        cues = [(0.5, "Intro", "#00FF00"), (4.0, "Trim", "#FFFFFF"), (9.5, "Drop", "#FF0000")]
+        self.assertEqual(
+            app._shift_cues_after_trim(cues, 4.0),
+            [(0.0, "Trim", "#FFFFFF"), (5.5, "Drop", "#FF0000")],
+        )
+        self.assertAlmostEqual(app._shift_grid_anchor_after_trim(0.0, 4.25, 120.0), 0.25)
+
+    def test_trim_audio_file_uses_atomic_ffmpeg_export(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = os.path.join(temp_dir, "source.mp3")
+            destination = os.path.join(temp_dir, "source_trimmed.mp3")
+            with open(source, "wb") as target:
+                target.write(b"audio")
+            completed = types.SimpleNamespace(returncode=0, stderr=b"")
+            with mock.patch.object(app, "_usable_media_binary", return_value=True), \
+                    mock.patch.object(app, "FFMPEG_BIN", "ffmpeg.exe", create=True), \
+                    mock.patch.object(app.subprocess, "run", return_value=completed) as run, \
+                    mock.patch.object(app, "write_serato_cues") as write_cues:
+                app._trim_audio_file(source, destination, 4.0, [(0.0, "Trim", "#FFFFFF")])
+            command = run.call_args.args[0]
+            self.assertIn("-ss", command)
+            self.assertIn("4.000000000", command)
+            self.assertIn("-map_metadata", command)
+            self.assertTrue(os.path.exists(destination))
+            write_cues.assert_called_once()
 
     def test_player_bar_counters_start_at_song_zero(self):
         overlay = types.SimpleNamespace(

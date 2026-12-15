@@ -2828,6 +2828,440 @@ def _touch_lru(cache, key):
     if key in cache:
         cache.move_to_end(key)
 
+def _insert_cue_region_right(cues, click_position, new_name, new_color):
+    ordered = sorted(
+        [(float(position), str(name), str(color)) for position, name, color in cues],
+        key=lambda cue: cue[0],
+    )
+    click_position = max(0.0, float(click_position))
+    insert_at = next(
+        (index for index, cue in enumerate(ordered) if cue[0] > click_position),
+        len(ordered),
+    )
+    ordered.insert(insert_at, (click_position, str(new_name), str(new_color)))
+    return ordered, insert_at
+
+
+def _insert_cue_region_left(cues, click_position, new_name, new_color):
+    ordered = sorted(
+        [(float(position), str(name), str(color)) for position, name, color in cues],
+        key=lambda cue: cue[0],
+    )
+    click_position = max(0.0, float(click_position))
+    if not ordered:
+        return [(0.0, str(new_name), str(new_color))], 0, -1
+    insert_at = next(
+        (index for index, cue in enumerate(ordered) if cue[0] > click_position),
+        len(ordered),
+    )
+    if insert_at == 0:
+        first_position, first_name, first_color = ordered[0]
+        updated = [
+            (0.0, str(new_name), str(new_color)),
+            (click_position, first_name, first_color),
+            *ordered[1:],
+        ]
+        return updated, 0, 0
+    left_index = insert_at - 1
+    left_position, left_name, left_color = ordered[left_index]
+    updated = [
+        *ordered[:left_index],
+        (left_position, str(new_name), str(new_color)),
+        (click_position, left_name, left_color),
+        *ordered[insert_at:],
+    ]
+    return updated, left_index, left_index
+
+
+def _shift_cues_after_trim(cues, trim_seconds):
+    offset = max(0.0, float(trim_seconds))
+    return [
+        (max(0.0, float(position) - offset), name, color)
+        for position, name, color in sorted(cues, key=lambda cue: float(cue[0]))
+        if float(position) + 0.000001 >= offset
+    ]
+
+
+def _shift_grid_anchor_after_trim(grid_anchor, trim_seconds, bpm):
+    if grid_anchor is None:
+        return None
+    shifted = float(grid_anchor) - max(0.0, float(trim_seconds))
+    try:
+        bpm = float(bpm)
+    except (TypeError, ValueError):
+        return shifted
+    if 30.0 <= bpm <= 300.0 and shifted < 0.0:
+        beat = 60.0 / bpm
+        shifted += math.ceil((-shifted) / beat) * beat
+    return shifted
+
+
+def _normalize_feature_range(values):
+    values = np.asarray(values, dtype=np.float32)
+    if values.size == 0:
+        return values
+    floor = float(np.percentile(values, 5))
+    ceiling = float(np.percentile(values, 95))
+    if ceiling - floor <= 1e-8:
+        return np.zeros_like(values)
+    return np.clip((values - floor) / (ceiling - floor), 0.0, 1.0)
+
+
+def _score_phrase_hypotheses(
+    beat_features,
+    beat_novelty,
+    bpm,
+    grid_anchor,
+    duration,
+    cue_times=None,
+    phrase_lengths=(4, 8, 16, 32),
+):
+    beat_features = np.asarray(beat_features, dtype=np.float32)
+    beat_novelty = _normalize_feature_range(beat_novelty)
+    cue_times = sorted(float(value) for value in (cue_times or []))
+    beat_seconds = 60.0 / float(bpm)
+    bar_seconds = beat_seconds * 4.0
+    total_bars = max(1, int(math.ceil(len(beat_features) / 4.0)))
+    bar_features = []
+    bar_novelty = []
+    for start in range(0, total_bars * 4, 4):
+        end = min(len(beat_features), start + 4)
+        if start >= len(beat_features):
+            break
+        bar_features.append(np.mean(beat_features[start:end], axis=0))
+        bar_novelty.append(float(np.max(beat_novelty[start:end])))
+    bar_features = np.asarray(bar_features, dtype=np.float32)
+    bar_novelty = _normalize_feature_range(bar_novelty)
+    candidates = []
+    phrase_prior = {4: 0.72, 8: 1.0, 16: 0.95, 32: 0.82}
+    for phrase_bars in phrase_lengths:
+        phrase_bars = int(phrase_bars)
+        if phrase_bars <= 0 or total_bars < phrase_bars:
+            continue
+        for offset_bars in range(phrase_bars):
+            boundary_bars = list(range(offset_bars, total_bars, phrase_bars))
+            if not boundary_bars:
+                continue
+            scored_boundaries = [
+                float(bar_novelty[index])
+                for index in boundary_bars
+                if 0 <= index < len(bar_novelty)
+            ]
+            boundary_score = float(np.mean(scored_boundaries)) if scored_boundaries else 0.0
+            if len(scored_boundaries) < 2:
+                boundary_score *= 0.65
+
+            complete_starts = [
+                index for index in boundary_bars
+                if index + phrase_bars <= total_bars
+            ]
+            phrase_vectors = [
+                np.mean(bar_features[index:index + phrase_bars], axis=0)
+                for index in complete_starts
+            ]
+            similarities = []
+            for previous, current in zip(phrase_vectors, phrase_vectors[1:]):
+                denominator = float(np.linalg.norm(previous) * np.linalg.norm(current))
+                if denominator > 1e-8:
+                    similarities.append(
+                        (float(np.dot(previous, current)) / denominator + 1.0) / 2.0
+                    )
+            repetition_score = float(np.mean(similarities)) if similarities else 0.5
+
+            boundary_times = [
+                float(grid_anchor) + index * bar_seconds
+                for index in boundary_bars
+                if 0.0 <= float(grid_anchor) + index * bar_seconds <= float(duration)
+            ]
+            cue_score = 0.5
+            if cue_times and boundary_times:
+                nearest = []
+                for cue_time in cue_times:
+                    distances = [abs(cue_time - value) for value in boundary_times]
+                    if distances:
+                        nearest.append(math.exp(-min(distances) / max(0.25, beat_seconds)))
+                cue_score = float(np.mean(nearest)) if nearest else 0.5
+
+            score = min(
+                1.0,
+                boundary_score * 0.48
+                + repetition_score * 0.22
+                + cue_score * 0.16
+                + phrase_prior.get(phrase_bars, 0.5) * 0.14,
+            )
+            confidence = min(0.98, max(0.25, score))
+            candidates.append({
+                "phrase_bars": phrase_bars,
+                "offset_bars": offset_bars,
+                "score": score,
+                "confidence": confidence,
+                "boundaries": boundary_times,
+                "boundary_score": boundary_score,
+                "repetition_score": repetition_score,
+                "cue_alignment_score": cue_score,
+            })
+    candidates.sort(key=lambda value: value["score"], reverse=True)
+    if not candidates:
+        return {
+            "phrase_bars": min(phrase_lengths),
+            "offset_bars": 0,
+            "score": 0.0,
+            "confidence": 0.0,
+            "boundaries": [0.0],
+            "alternates": [],
+        }
+    best = dict(candidates[0])
+    selected_boundaries = {
+        max(0, round((value - float(grid_anchor)) / bar_seconds))
+        for value in best["boundaries"]
+    }
+    drop_candidates = []
+    for boundary_bar in sorted(selected_boundaries):
+        start_beat = boundary_bar * 4
+        if start_beat <= 0 or start_beat >= len(beat_features):
+            continue
+        energy_index = min(3, beat_features.shape[1] - 1)
+        previous = np.mean(beat_features[max(0, start_beat - 4):start_beat, energy_index])
+        following = np.mean(beat_features[start_beat:min(len(beat_features), start_beat + 8), energy_index])
+        energy_delta = float(following - previous)
+        rise = max(0.0, energy_delta)
+        drop_candidates.append({
+            "position": float(grid_anchor) + boundary_bar * bar_seconds,
+            "confidence": float(bar_novelty[min(boundary_bar, len(bar_novelty) - 1)]),
+            "label": "Drop" if energy_delta >= 0.0 else "Transition",
+            "rise": rise,
+        })
+    normalized_rises = _normalize_feature_range(
+        np.asarray([candidate["rise"] for candidate in drop_candidates], dtype=np.float32)
+    ) if drop_candidates else np.asarray([], dtype=np.float32)
+    for index, candidate in enumerate(drop_candidates):
+        candidate["confidence"] = min(
+            1.0,
+            candidate["confidence"] * 0.72
+            + float(normalized_rises[index]) * 0.28,
+        )
+        candidate.pop("rise", None)
+    drop_candidates.sort(key=lambda value: value["confidence"], reverse=True)
+    best["drops"] = [
+        candidate
+        for candidate in drop_candidates
+        if candidate["confidence"] >= 0.28
+    ][:8]
+    best["alternates"] = candidates[1:4]
+    return best
+
+
+def analyze_track_phrasing(
+    filepath,
+    bpm=0.0,
+    grid_anchor=None,
+    cues=None,
+    audio_cache=None,
+):
+    if audio_cache is None:
+        waveform, sample_rate = _raw_ffmpeg_decode(filepath)
+    else:
+        waveform, sample_rate = audio_cache
+    if not isinstance(waveform, torch.Tensor) or waveform.numel() == 0:
+        raise RuntimeError("No audio samples were available for phrase analysis")
+    mono = waveform.to(dtype=torch.float32, device="cpu")
+    if mono.ndim > 1:
+        mono = mono.mean(dim=0)
+    duration = float(mono.numel()) / float(sample_rate)
+    if duration <= 0.0:
+        raise RuntimeError("Track duration is unavailable for phrase analysis")
+    hop = 1024
+    n_fft = 2048
+    frame_window = torch.hann_window(n_fft)
+    spectrum = torch.stft(
+        mono,
+        n_fft=n_fft,
+        hop_length=hop,
+        window=frame_window,
+        center=True,
+        return_complex=True,
+    )
+    magnitude = torch.log1p(torch.abs(spectrum)).cpu().numpy().astype(np.float32)
+    frequencies = np.fft.rfftfreq(n_fft, 1.0 / float(sample_rate))
+    band_ranges = ((30.0, 120.0), (120.0, 500.0), (500.0, 2400.0), (2400.0, 16000.0))
+    frame_bands = np.vstack([
+        magnitude[(frequencies >= low) & (frequencies <= high)].mean(axis=0)
+        if np.any((frequencies >= low) & (frequencies <= high))
+        else np.zeros(magnitude.shape[1], dtype=np.float32)
+        for low, high in band_ranges
+    ])
+    frame_energy = frame_bands.mean(axis=0)
+    frame_flux = np.pad(
+        np.maximum(frame_bands[:, 1:] - frame_bands[:, :-1], 0.0).mean(axis=0),
+        (1, 0),
+    )
+    frames_per_second = float(sample_rate) / hop
+
+    try:
+        bpm = float(bpm)
+    except (TypeError, ValueError):
+        bpm = 0.0
+    if not 30.0 <= bpm <= 300.0:
+        onset = np.maximum(frame_flux - np.percentile(frame_flux, 30), 0.0)
+        onset = onset - float(onset.mean())
+        minimum_lag = max(1, int(round(frames_per_second * 60.0 / 190.0)))
+        maximum_lag = max(minimum_lag + 1, int(round(frames_per_second * 60.0 / 70.0)))
+        maximum_lag = min(maximum_lag, max(1, len(onset) // 3))
+        tempo_scores = []
+        for lag in range(minimum_lag, maximum_lag + 1):
+            if lag >= len(onset):
+                continue
+            correlation = float(np.dot(onset[:-lag], onset[lag:])) / max(1, len(onset) - lag)
+            candidate_bpm = 60.0 * frames_per_second / lag
+            tempo_prior = math.exp(-abs(math.log(candidate_bpm / 120.0)) * 0.22)
+            tempo_scores.append((correlation * tempo_prior, candidate_bpm))
+        bpm = max(tempo_scores, key=lambda value: value[0])[1] if tempo_scores else 120.0
+
+    beat_seconds = 60.0 / bpm
+    try:
+        grid_anchor = float(grid_anchor) if grid_anchor is not None else None
+    except (TypeError, ValueError):
+        grid_anchor = None
+    if grid_anchor is None:
+        phase_scores = []
+        for phase in np.linspace(0.0, beat_seconds, 40, endpoint=False):
+            positions = np.arange(phase, min(duration, phase + beat_seconds * 512), beat_seconds)
+            frame_indices = np.minimum(
+                len(frame_flux) - 1,
+                np.maximum(0, np.rint(positions * frames_per_second).astype(int)),
+            )
+            phase_scores.append((float(np.mean(frame_flux[frame_indices])), phase))
+        grid_anchor = max(phase_scores, key=lambda value: value[0])[1] if phase_scores else 0.0
+
+    total_beats = max(1, int(math.floor((duration - grid_anchor) / beat_seconds)) + 1)
+    beat_features = []
+    beat_novelty = []
+    for beat_index in range(total_beats):
+        beat_time = grid_anchor + beat_index * beat_seconds
+        frame_start = max(0, min(len(frame_energy) - 1, int(round(beat_time * frames_per_second))))
+        frame_end = max(
+            frame_start + 1,
+            min(len(frame_energy), int(round((beat_time + beat_seconds) * frames_per_second))),
+        )
+        values = [
+            float(frame_energy[frame_start:frame_end].mean()),
+            *(float(frame_bands[band, frame_start:frame_end].mean()) for band in range(4)),
+            float(frame_flux[frame_start:frame_end].mean()),
+        ]
+        beat_features.append(values)
+        transition_end = min(len(frame_flux), frame_start + max(1, int(frames_per_second * 0.08)))
+        beat_novelty.append(float(frame_flux[frame_start:transition_end].max()))
+    beat_features = np.asarray(beat_features, dtype=np.float32)
+    if len(beat_features):
+        mean = beat_features.mean(axis=0, keepdims=True)
+        std = beat_features.std(axis=0, keepdims=True) + 1e-6
+        normalized_features = (beat_features - mean) / std
+    else:
+        normalized_features = beat_features
+    cue_times = [float(cue[0]) for cue in (cues or [])]
+    result = _score_phrase_hypotheses(
+        normalized_features,
+        np.asarray(beat_novelty, dtype=np.float32),
+        bpm,
+        grid_anchor,
+        duration,
+        cue_times=cue_times,
+    )
+    result.update({
+        "bpm": float(bpm),
+        "grid_anchor": float(grid_anchor),
+        "duration": duration,
+        "total_beats": total_beats,
+        "total_bars": max(1, int(math.ceil(total_beats / 4.0))),
+    })
+    return result
+
+
+def _trim_audio_file(source, destination, trim_seconds, cues=None):
+    source = os.path.abspath(os.fspath(source))
+    destination = os.path.abspath(os.fspath(destination))
+    trim_seconds = max(0.0, float(trim_seconds))
+    if not os.path.isfile(source):
+        raise RuntimeError(f"Source audio file does not exist: {source}")
+    if not _usable_media_binary(FFMPEG_BIN):
+        raise RuntimeError(
+            f"FFmpeg binary is missing or invalid: {FFMPEG_BIN}. "
+            "Use the crash log or reinstall the application package."
+        )
+    if os.path.normcase(source) == os.path.normcase(destination):
+        raise ValueError("The trimmed file must be saved to a different path than the source")
+    extension = os.path.splitext(destination)[1].lower()
+    audio_args = {
+        ".mp3": ["-c:a", "libmp3lame", "-q:a", "1", "-id3v2_version", "3"],
+        ".flac": ["-c:a", "flac", "-compression_level", "8"],
+        ".wav": ["-c:a", "pcm_s16le"],
+        ".aif": ["-c:a", "pcm_s16be"],
+        ".aiff": ["-c:a", "pcm_s16be"],
+        ".m4a": ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"],
+        ".aac": ["-c:a", "aac", "-b:a", "256k"],
+        ".ogg": ["-c:a", "libvorbis", "-q:a", "6"],
+    }.get(extension)
+    if audio_args is None:
+        raise ValueError(f"Unsupported trimmed output format: {extension or '(none)'}")
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="ai_autocue_trim_",
+        suffix=extension,
+        dir=os.path.dirname(destination),
+    )
+    os.close(descriptor)
+    command = [
+        FFMPEG_BIN,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-ss",
+        f"{trim_seconds:.9f}",
+        "-i",
+        source,
+        "-map",
+        "0:a:0",
+        "-map",
+        "0:v?",
+        "-map_metadata",
+        "0",
+        *audio_args,
+        "-c:v",
+        "copy",
+        temporary,
+    ]
+    si = subprocess.STARTUPINFO() if os.name == "nt" else None
+    if si:
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    replaced = False
+    try:
+        completed = subprocess.run(
+            command,
+            startupinfo=si,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if completed.returncode != 0:
+            stderr = completed.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"FFmpeg could not trim {os.path.basename(source)}"
+                f"{': ' + stderr if stderr else ''}"
+            )
+        if cues and extension in (".mp3", ".flac", ".aif", ".aiff"):
+            write_serato_cues(temporary, list(cues))
+        os.replace(temporary, destination)
+        replaced = True
+    finally:
+        if not replaced and os.path.exists(temporary):
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+    return destination
+
+
 def _raw_ffmpeg_decode(uri):
     sr = 44100
     if not _usable_media_binary(FFMPEG_BIN):
@@ -5851,6 +6285,45 @@ class SectionBarOverlay(tk.Toplevel):
         ttk.Button(editor_bar, text="−10 ms", command=lambda: self.nudge_selected_cue(-0.01)).pack(side="right", padx=(6, 0))
         ttk.Button(editor_bar, text="Slot", command=self.reassign_selected_cue_slot).pack(side="right", padx=(6, 0))
         ttk.Button(editor_bar, text="Color", command=self.pick_selected_cue_color).pack(side="right")
+        self.remove_trim_btn = ttk.Button(
+            editor_bar,
+            text="Remove Trim",
+            command=self.remove_leading_trim,
+        )
+        self.remove_trim_btn.pack(side="right", padx=(0, 6))
+        Tooltip(self.remove_trim_btn, "Save a new audio file with everything before the Trim cue removed.")
+        cue_insert_left = bool(self.cfg.get("vdj_cue_insert_left", True))
+        self.cue_insert_right_var = tk.BooleanVar(value=not cue_insert_left)
+        self.cue_insert_side_switch = ctk.CTkSwitch(
+            editor_bar,
+            text="Cue Add: Right" if self.cue_insert_right_var.get() else "Cue Add: Left",
+            variable=self.cue_insert_right_var,
+            command=self._toggle_cue_insert_side,
+            width=112,
+            height=22,
+            fg_color=THEME["entry"],
+            progress_color=THEME["accent"],
+            button_color="#D8E3EE",
+            button_hover_color="#FFFFFF",
+            text_color=THEME["text"],
+            font=("Segoe UI", 9, "bold"),
+            bg_color=THEME["body"],
+        )
+        self.cue_insert_side_switch.pack(side="right", padx=(0, 6))
+        Tooltip(
+            self.cue_insert_side_switch,
+            "Left/off: the new cue region extends left from the click. Right/on: it extends right.",
+        )
+        self.analyze_phrasing_btn = ttk.Button(
+            editor_bar,
+            text="Analyze Phrasing",
+            command=self.analyze_current_phrasing,
+        )
+        self.analyze_phrasing_btn.pack(side="right", padx=(0, 6))
+        Tooltip(
+            self.analyze_phrasing_btn,
+            "Analyze local audio for BPM, beat phase, phrase length, and likely drop boundaries.",
+        )
         if self.player_mode:
             volume_panel = ctk.CTkFrame(
                 editor_bar,
@@ -6957,8 +7430,128 @@ class SectionBarOverlay(tk.Toplevel):
             )
 
     def _set_phrase_bars(self, phrase_bars):
-        self.cfg["vdj_phrase_bars"] = int(phrase_bars)
+        phrase_bars = int(phrase_bars)
+        self.cfg["vdj_phrase_bars"] = phrase_bars
+        for indicator in self.beat_bar_indicators.values():
+            indicator.phrase_bars = phrase_bars
+            indicator.phrase_bars_var.set(str(phrase_bars))
+            indicator._draw()
         save_config(self.cfg)
+
+    def analyze_current_phrasing(self):
+        track = self._trim_action_track()
+        if not isinstance(track, dict):
+            self.draw_status("Select one deck track before analyzing phrasing")
+            return
+        filepath = str(track.get("filepath", ""))
+        if not filepath or not os.path.isfile(filepath):
+            messagebox.showerror(
+                "Analyze Phrasing",
+                "Phrase analysis requires a readable local audio file. Streaming-only tracks are not supported yet.",
+                parent=self,
+            )
+            return
+        self.analyze_phrasing_btn.configure(state="disabled")
+        self.draw_status("Analyzing local BPM, beat phase, phrases, and drop boundaries…")
+
+        def finish(error=None, result=None):
+            self.analyze_phrasing_btn.configure(state="normal")
+            if error is not None:
+                messagebox.showerror("Analyze Phrasing", str(error), parent=self)
+                self.draw_status(f"Phrase analysis failed: {error}")
+                return
+            track["phrasing_analysis"] = result
+            if not 30.0 <= float(track.get("bpm", 0.0) or 0.0) <= 300.0:
+                track["bpm"] = result["bpm"]
+            if track.get("grid_anchor") is None:
+                track["grid_anchor"] = result["grid_anchor"]
+            phrase_bars = int(result.get("phrase_bars", 16))
+            self._set_phrase_bars(phrase_bars)
+            self.draw()
+            alternate = result.get("alternates", [])
+            alternate_text = ", ".join(
+                f"{item['phrase_bars']} bars ({item['confidence']:.0%})"
+                for item in alternate[:2]
+            )
+            drop_count = len(result.get("drops", []))
+            summary = (
+                f"Detected {phrase_bars}-bar phrasing at {result['confidence']:.0%} confidence. "
+                f"{drop_count} likely transition/drop boundary"
+                f"{'s' if drop_count != 1 else ''} found."
+            )
+            if alternate_text:
+                summary += f"\n\nAlternates: {alternate_text}."
+            self.draw_status(summary.replace("\n", " "))
+            if drop_count and messagebox.askyesno(
+                "Phrase Analysis",
+                summary + "\n\nAdd the strongest suggested Drop cues now? You can still edit or revert them.",
+                parent=self,
+            ):
+                self._apply_phrasing_drop_cues(track, result)
+            else:
+                messagebox.showinfo("Phrase Analysis", summary, parent=self)
+
+        def worker():
+            try:
+                result = analyze_track_phrasing(
+                    filepath,
+                    bpm=track.get("bpm", 0.0),
+                    grid_anchor=track.get("grid_anchor"),
+                    cues=track.get("cues", []),
+                )
+                self.after(0, lambda: finish(result=result))
+            except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                self.after(0, lambda error=exc: finish(error=error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_phrasing_drop_cues(self, track, result):
+        existing_cues = sorted(track.get("cues", []), key=lambda cue: float(cue[0]))
+        beat_seconds = 60.0 / max(30.0, float(result.get("bpm", 120.0)))
+        candidates = [
+            suggestion
+            for suggestion in result.get("drops", [])
+            if suggestion.get("label") == "Drop"
+            and not any(
+                abs(float(cue[0]) - float(suggestion["position"])) < beat_seconds / 2.0
+                for cue in existing_cues
+            )
+        ]
+        candidates = candidates[:max(0, 12 - len(existing_cues))]
+        if not candidates:
+            self.draw_status("Suggested drop boundaries are already covered by existing cues")
+            return
+        deck = 1 if self.player_mode else (self.selected_cue_deck or next((state.get("deck") for state in self.vdj_states if state.get("track") is track), 1))
+        self._begin_cue_edit(deck, track)
+        drop_name, drop_default_color = self.cfg.get("cues", {}).get(
+            "drop", DEFAULT_CUE_STYLES["drop"]
+        )
+        additions = []
+        for suggestion in candidates[:8]:
+            cue_name, cue_color = self._cue_style_for_name(
+                drop_name,
+                drop_default_color,
+                existing_cues + additions,
+            )
+            additions.append((float(suggestion["position"]), cue_name, cue_color))
+        existing_cues.extend(additions)
+        track["cues"] = sorted(existing_cues, key=lambda cue: float(cue[0]))
+        track["cue_slots"] = list(range(1, len(track["cues"]) + 1))
+        track["cue_confidences"] = [
+            float(next((item["confidence"] for item in sorted(candidates, key=lambda value: value["position"]) if abs(item["position"] - float(cue[0])) < 0.001), 1.0))
+            for cue in track["cues"]
+        ]
+        track["cue_confidence_sources"] = [
+            "phrase-analysis" if any(abs(item["position"] - float(cue[0])) < 0.001 for item in additions) else "existing"
+            for cue in track["cues"]
+        ]
+        track["cue_color_overrides"] = [cue[2] for cue in track["cues"]]
+        track["cue_color_override_map"] = dict(track.get("cue_color_override_map", {}))
+        for cue in additions:
+            track["cue_color_override_map"][f"{float(cue[0]):.6f}|{cue[1].casefold()}"] = cue[2]
+        self._refresh_cue_editor_buttons()
+        self.draw()
+        self.draw_status(f"Added {len(additions)} suggested Drop cue(s); review and Save to commit")
 
     def _beat_indicator_playback(self, deck_id):
         state = next(
@@ -7542,6 +8135,171 @@ class SectionBarOverlay(tk.Toplevel):
             self.cue_edit_status_var.set("Arrow keys nudge selected cue · Shift = 100 ms · Ctrl = 1 s")
         else:
             self.cue_edit_status_var.set("Select a cue to edit")
+
+    def _toggle_cue_insert_side(self):
+        insert_left = not bool(self.cue_insert_right_var.get())
+        self.cfg["vdj_cue_insert_left"] = insert_left
+        self.cue_insert_side_switch.configure(
+            text="Cue Add: Right" if self.cue_insert_right_var.get() else "Cue Add: Left"
+        )
+        save_config(self.cfg)
+
+    def _trim_action_track(self):
+        if self.player_mode:
+            track = self.vdj_states[0].get("track") if self.vdj_states else None
+            if isinstance(track, dict):
+                return track
+            if self.tracks and 0 <= self.current_index < len(self.tracks):
+                return self.tracks[self.current_index]
+            return None
+        selected_deck = self.selected_cue_deck
+        if selected_deck is not None:
+            state = next(
+                (item for item in self.vdj_states if int(item.get("deck", 0)) == int(selected_deck)),
+                None,
+            )
+            if isinstance((state or {}).get("track"), dict):
+                return state["track"]
+        available = [state.get("track") for state in self.vdj_states if isinstance(state.get("track"), dict)]
+        return available[0] if len(available) == 1 else None
+
+    def remove_leading_trim(self):
+        if self.pending_cue_edits and not self.save_pending_cue_edits():
+            return
+        track = self._trim_action_track()
+        if not isinstance(track, dict):
+            self.draw_status("Select a deck cue before removing its leading trim")
+            return
+        source = str(track.get("filepath", ""))
+        if not source or not os.path.isfile(source):
+            messagebox.showerror(
+                "Remove Trim",
+                "A readable local audio file is required. Streaming or offline-only VirtualDJ tracks cannot be trimmed here.",
+                parent=self,
+            )
+            return
+        trim_name = str(self.cfg.get("cues", {}).get("trim", DEFAULT_CUE_STYLES["trim"])[0]).strip()
+        slot_cues = self._resolved_track_cues_with_slots(track)
+        trim_entry = next(
+            (
+                (slot, cue)
+                for slot, cue in slot_cues
+                if str(cue[1]).strip().casefold() in {trim_name.casefold(), "trim"}
+            ),
+            None,
+        )
+        if trim_entry is None:
+            messagebox.showerror("Remove Trim", "This track does not contain a Trim cue.", parent=self)
+            return
+        trim_seconds = max(0.0, float(trim_entry[1][0]))
+        if trim_seconds < 0.001:
+            messagebox.showinfo("Remove Trim", "The Trim cue is already at the start of this track.", parent=self)
+            return
+        extension = os.path.splitext(source)[1]
+        stem = os.path.splitext(os.path.basename(source))[0]
+        destination = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save Track Without Leading Trim",
+            initialdir=os.path.dirname(source),
+            initialfile=f"{stem}_trimmed{extension}",
+            defaultextension=extension,
+            filetypes=[("Audio file", f"*{extension}"), ("All files", "*.*")],
+        )
+        if not destination:
+            return
+        if os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(destination)):
+            messagebox.showerror("Remove Trim", "Choose a different filename; the original audio is kept unchanged.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "Remove Trim",
+            f"Remove {self._time_text(trim_seconds)} from the start and save a new file?\n\n"
+            f"Original: {os.path.basename(source)}\n"
+            f"New file: {os.path.basename(destination)}",
+            parent=self,
+        ):
+            return
+        new_cues = _shift_cues_after_trim(
+            [cue for _slot, cue in slot_cues],
+            trim_seconds,
+        )
+        kept_slots = [
+            slot
+            for slot, cue in slot_cues
+            if float(cue[0]) + 0.000001 >= trim_seconds
+        ]
+        shifted_grid_anchor = _shift_grid_anchor_after_trim(
+            track.get("grid_anchor"), trim_seconds, track.get("bpm", 0.0)
+        )
+        new_track = dict(track)
+        new_track.update({
+            "filepath": os.path.normpath(destination),
+            "cues": new_cues,
+            "existing_cues": list(new_cues),
+            "cue_slots": kept_slots,
+            "cue_confidences": [],
+            "cue_confidence_sources": [],
+            "cue_color_overrides": [],
+            "cue_color_override_map": {},
+            "grid_anchor": shifted_grid_anchor,
+            "duration": max(0.0, float(track.get("duration", 0.0) or 0.0) - trim_seconds),
+            "waveform": None,
+            "player_db_dirty": False,
+            "trimmed_from": source,
+            "removed_trim_seconds": trim_seconds,
+        })
+        for cue_field in ("ai_cues", "existing_cues"):
+            new_track[cue_field] = _shift_cues_after_trim(track.get(cue_field, []), trim_seconds)
+        new_track["existing_cues"] = list(new_cues)
+        self.remove_trim_btn.configure(state="disabled")
+        self.draw_status(f"Removing {self._time_text(trim_seconds)} of leading audio…")
+
+        def finish(error=None, metadata=None):
+            self.remove_trim_btn.configure(state="normal")
+            if error is not None:
+                messagebox.showerror("Remove Trim", str(error), parent=self)
+                self.draw_status(f"Trim removal failed: {error}")
+                return
+            if isinstance(metadata, dict):
+                new_track.update(metadata)
+                new_track["filepath"] = os.path.normpath(destination)
+                new_track["cues"] = list(new_cues)
+                new_track["existing_cues"] = list(new_cues)
+                new_track["cue_slots"] = kept_slots
+                new_track["grid_anchor"] = shifted_grid_anchor
+                if metadata.get("duration"):
+                    new_track["duration"] = float(metadata["duration"])
+            if self.player_mode:
+                existing = next(
+                    (
+                        index
+                        for index, item in enumerate(self.tracks)
+                        if track_identity(item.get("filepath")) == track_identity(destination)
+                    ),
+                    None,
+                )
+                if existing is None:
+                    self.tracks.append(new_track)
+                    self.current_index = len(self.tracks) - 1
+                else:
+                    self.tracks[existing] = new_track
+                    self.current_index = existing
+                self.track_cache[track_identity(destination)] = new_track
+                prefetch_waveform(destination)
+                self._load_local_player_track()
+            self.draw()
+            message = f"Saved {os.path.basename(destination)} with {self._time_text(trim_seconds)} removed. Original unchanged."
+            self.draw_status(message)
+            messagebox.showinfo("Remove Trim", message, parent=self)
+
+        def worker():
+            try:
+                _trim_audio_file(source, destination, trim_seconds, new_cues)
+                metadata = get_audio_meta(destination)
+                self.after(0, lambda: finish(metadata=metadata))
+            except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                self.after(0, lambda error=exc: finish(error=error))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def save_pending_cue_edits(self):
         if not self.pending_cue_edits:
@@ -8232,33 +8990,64 @@ class SectionBarOverlay(tk.Toplevel):
                 return
             self._begin_cue_edit(state["deck"], track)
             insert_at = next((idx for idx, cue in enumerate(cues) if float(cue[0]) > position), len(cues))
-            previous_name = cues[max(0, insert_at - 1)][1] if cues else "Cue"
-            cue_color = cues[max(0, insert_at - 1)][2] if cues else "#38BDF8"
+            source_index = max(0, insert_at - 1) if cues else -1
+            previous_name = cues[source_index][1] if cues else "Cue"
+            cue_color = cues[source_index][2] if cues else "#38BDF8"
             requested_name = new_name.strip()
             if requested_name.casefold() in ("cue", "new cue", ""):
                 requested_name = previous_name
             cue_name, cue_color = self._cue_style_for_name(requested_name, cue_color, cues)
-            cues.insert(insert_at, (position, cue_name, cue_color))
-            previous_count = len(cues) - 1
-            confidence_values = list(track.get("cue_confidences", []))
-            confidence_sources = list(track.get("cue_confidence_sources", []))
-            color_overrides = list(track.get("cue_color_overrides", []))
-            confidence_values = (confidence_values + [None] * previous_count)[:previous_count]
-            confidence_sources = (confidence_sources + ["unknown"] * previous_count)[:previous_count]
-            confidence_values.insert(insert_at, 1.0)
-            confidence_sources.insert(insert_at, "manual")
-            if len(color_overrides) < len(cues):
-                color_overrides = (color_overrides + [None] * len(cues))[:len(cues)]
-            color_overrides.insert(insert_at, cue_color)
-            color_overrides = color_overrides[:len(cues)]
+            old_cues = list(cues)
+            old_confidence = list(track.get("cue_confidences", []))
+            old_sources = list(track.get("cue_confidence_sources", []))
+            old_colors = list(track.get("cue_color_overrides", []))
+            previous_count = len(old_cues)
+            old_confidence = (old_confidence + [None] * previous_count)[:previous_count]
+            old_sources = (old_sources + ["unknown"] * previous_count)[:previous_count]
+            old_colors = (old_colors + [None] * previous_count)[:previous_count]
+            if not self.cue_insert_right_var.get():
+                cues, selected_index, duplicated_index = _insert_cue_region_left(
+                    old_cues,
+                    position,
+                    cue_name,
+                    cue_color,
+                )
+                if duplicated_index >= 0:
+                    confidence_values = list(old_confidence)
+                    confidence_sources = list(old_sources)
+                    color_overrides = list(old_colors)
+                    confidence_values[duplicated_index] = 1.0
+                    confidence_sources[duplicated_index] = "manual"
+                    color_overrides[duplicated_index] = cue_color
+                    confidence_values.insert(duplicated_index + 1, old_confidence[duplicated_index])
+                    confidence_sources.insert(duplicated_index + 1, old_sources[duplicated_index])
+                    color_overrides.insert(duplicated_index + 1, old_colors[duplicated_index])
+                else:
+                    confidence_values = [1.0]
+                    confidence_sources = ["manual"]
+                    color_overrides = [cue_color]
+            else:
+                cues, selected_index = _insert_cue_region_right(
+                    old_cues,
+                    position,
+                    cue_name,
+                    cue_color,
+                )
+                confidence_values = list(old_confidence)
+                confidence_sources = list(old_sources)
+                color_overrides = list(old_colors)
+                confidence_values.insert(selected_index, 1.0)
+                confidence_sources.insert(selected_index, "manual")
+                color_overrides.insert(selected_index, cue_color)
             track["cue_confidences"] = confidence_values
             track["cue_confidence_sources"] = confidence_sources
             track["cue_color_overrides"] = color_overrides
             override_map = dict(track.get("cue_color_override_map", {}))
-            override_map[f"{float(position):.6f}|{cue_name.casefold()}"] = cue_color
+            new_cue = cues[selected_index]
+            override_map[f"{float(new_cue[0]):.6f}|{new_cue[1].casefold()}"] = cue_color
             track["cue_color_override_map"] = override_map
             self.selected_cue_deck = state["deck"]
-            self.selected_cue_index = insert_at
+            self.selected_cue_index = selected_index
             cue_slots = list(range(1, len(cues) + 1))
             track["cue_slots"] = cue_slots
         track["cues"] = sorted(cues, key=lambda cue: float(cue[0]))
@@ -8807,6 +9596,43 @@ class SectionBarOverlay(tk.Toplevel):
 
         bpm = float(item.get("bpm", 0.0) or 0.0)
         grid_anchor = item.get("grid_anchor")
+        phrasing = item.get("phrasing_analysis")
+        if isinstance(phrasing, dict):
+            suggested_drops = {
+                round(float(item["position"]), 3): float(item.get("confidence", 0.0))
+                for item in phrasing.get("drops", [])
+                if isinstance(item, dict) and "position" in item
+            }
+            for index, boundary in enumerate(phrasing.get("boundaries", [])):
+                try:
+                    boundary = float(boundary)
+                except (TypeError, ValueError):
+                    continue
+                if not view_start <= boundary <= view_end:
+                    continue
+                x = bar_x0 + ((boundary - view_start) / view_duration) * bar_width
+                is_drop = round(boundary, 3) in suggested_drops
+                color = "#F59E0B" if is_drop else "#14B8A6"
+                self.canvas.create_line(
+                    x,
+                    top,
+                    x,
+                    bottom,
+                    fill=color,
+                    width=2 if is_drop else 1,
+                    dash=(5, 4),
+                )
+                if is_drop:
+                    self.canvas.create_polygon(
+                        x,
+                        top - 2,
+                        x - 5,
+                        top - 9,
+                        x + 5,
+                        top - 9,
+                        fill=color,
+                        outline="",
+                    )
         beats_mode = self.cfg.get("vdj_waveform_style", "Centered") == "Beats"
         if (beats_mode or self.cfg.get("vdj_beat_marks", True)) and 30.0 <= bpm <= 300.0 and grid_anchor is not None:
             beat_seconds = 60.0 / bpm
