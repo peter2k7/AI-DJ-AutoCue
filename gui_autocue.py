@@ -3011,6 +3011,9 @@ def _normalize_feature_range(values):
         return values
     floor = float(np.percentile(values, 5))
     ceiling = float(np.percentile(values, 95))
+    maximum = float(np.max(values))
+    if ceiling - floor <= 1e-8 and maximum > floor + 1e-8:
+        ceiling = maximum
     if ceiling - floor <= 1e-8:
         return np.zeros_like(values)
     return np.clip((values - floor) / (ceiling - floor), 0.0, 1.0)
@@ -3042,7 +3045,7 @@ def _score_phrase_hypotheses(
     bar_features = np.asarray(bar_features, dtype=np.float32)
     bar_novelty = _normalize_feature_range(bar_novelty)
     candidates = []
-    phrase_prior = {4: 0.72, 8: 1.0, 16: 0.95, 32: 0.82}
+    phrase_prior = {4: 0.72, 8: 1.0, 16: 0.95, 32: 0.65}
     for phrase_bars in phrase_lengths:
         phrase_bars = int(phrase_bars)
         if phrase_bars <= 0 or total_bars < phrase_bars:
@@ -3057,8 +3060,22 @@ def _score_phrase_hypotheses(
                 if 0 <= index < len(bar_novelty)
             ]
             boundary_score = float(np.mean(scored_boundaries)) if scored_boundaries else 0.0
-            if len(scored_boundaries) < 2:
-                boundary_score *= 0.65
+            boundary_indexes = {
+                index for index in boundary_bars
+                if 0 <= index < len(bar_novelty)
+            }
+            off_boundary_values = [
+                float(value)
+                for index, value in enumerate(bar_novelty)
+                if index not in boundary_indexes
+            ]
+            off_boundary_score = (
+                float(np.mean(off_boundary_values))
+                if off_boundary_values
+                else 0.5
+            )
+            boundary_contrast = max(0.0, boundary_score - off_boundary_score)
+            boundary_support = min(1.0, len(scored_boundaries) / 4.0)
 
             complete_starts = [
                 index for index in boundary_bars
@@ -3093,11 +3110,15 @@ def _score_phrase_hypotheses(
 
             score = min(
                 1.0,
-                boundary_score * 0.48
-                + repetition_score * 0.22
-                + cue_score * 0.16
-                + phrase_prior.get(phrase_bars, 0.5) * 0.14,
+                boundary_score * 0.38
+                + boundary_contrast * 0.16
+                + repetition_score * 0.16
+                + cue_score * 0.12
+                + phrase_prior.get(phrase_bars, 0.5) * 0.12
+                + boundary_support * 0.06
+                - (0.08 if phrase_bars == 32 else 0.0),
             )
+            score = max(0.0, score)
             confidence = min(0.98, max(0.25, score))
             candidates.append({
                 "phrase_bars": phrase_bars,
@@ -4013,7 +4034,7 @@ def load_config():
             "watch_auto_process", "watch_interval", "watch_file_state", "vdj_sync_overlay",
             "vdj_deck_count", "vdj_layout", "vdj_opacity", "vdj_opacity_levels", "vdj_zoom_levels",
             "vdj_scale_levels", "vdj_waveform_style", "vdj_readability_mode", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_snap_cue_edits", "vdj_split_ratio",
-            "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode", "vdj_player_volume", "vdj_player_muted", "vdj_audio_device",
+            "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_grid_anchor_overrides", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode", "vdj_player_volume", "vdj_player_muted", "vdj_audio_device",
         ):
             if opt_key in data:
                 cfg[opt_key] = data[opt_key]
@@ -5008,6 +5029,232 @@ def snap_grid(pos, song_elem, label="", trim_label="Trim", audio_cache=None):
         snapped = max(0.0, best_pos)
 
     return max(0.0, anc + round((snapped - anc) / bar) * bar)
+
+
+def _refine_audio_beat_grid(wav, sr, bpm_hint=0.0, max_seconds=120.0):
+    try:
+        import librosa
+    except ImportError:
+        return None
+    mono = wav.mean(dim=0).detach().cpu().float().numpy()
+    analysis_rate = 11025
+    if int(sr) != analysis_rate:
+        mono = librosa.resample(mono, orig_sr=int(sr), target_sr=analysis_rate)
+    max_samples = int(min(max_seconds, mono.size / analysis_rate) * analysis_rate)
+    mono = mono[:max_samples]
+    if mono.size < analysis_rate * 8:
+        return None
+    hop_length = 512
+    onset = librosa.onset.onset_strength(y=mono, sr=analysis_rate, hop_length=hop_length)
+    start_bpm = float(bpm_hint) if 60.0 <= float(bpm_hint or 0.0) <= 200.0 else 120.0
+    tempo, beat_frames = librosa.beat.beat_track(
+        onset_envelope=onset,
+        sr=analysis_rate,
+        hop_length=hop_length,
+        start_bpm=start_bpm,
+        units="frames",
+    )
+    tempo_value = float(np.asarray(tempo).reshape(-1)[0]) if np.asarray(tempo).size else 0.0
+    beat_frames = np.asarray(beat_frames, dtype=np.int64).reshape(-1)
+    if not 60.0 <= tempo_value <= 200.0 or beat_frames.size < 4:
+        return None
+    beat_frames = beat_frames[beat_frames < onset.size]
+    intervals = np.diff(beat_frames).astype(np.float64)
+    regularity = 1.0
+    if intervals.size:
+        mean_interval = float(np.mean(intervals))
+        if mean_interval > 0:
+            regularity = max(0.0, 1.0 - float(np.std(intervals) / mean_interval))
+    downbeat_scores = []
+    for phase in range(4):
+        values = onset[beat_frames[phase::4]] if beat_frames[phase::4].size else np.asarray([], dtype=float)
+        downbeat_scores.append(float(np.mean(values)) if values.size else 0.0)
+    downbeat_phase = int(np.argmax(downbeat_scores))
+    anchor = float(beat_frames[downbeat_phase] * hop_length / analysis_rate)
+    phase_strength = (max(downbeat_scores) + 1e-9) / (float(np.mean(downbeat_scores)) + 1e-9)
+    confidence = max(0.0, min(1.0, 0.48 + regularity * 0.30 + min(0.20, (phase_strength - 1.0) * 0.12)))
+    return {
+        "bpm": tempo_value,
+        "anchor": anchor,
+        "confidence": confidence,
+        "source": "audio-librosa-downbeat",
+        "beat_seconds": 60.0 / tempo_value,
+    }
+
+
+def infer_audio_beat_grid(wav, sr, bpm_hint=0.0, max_seconds=180.0):
+    if wav is None or int(sr) <= 0:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-unavailable"}
+    mono = wav.mean(dim=0).detach().cpu().float().numpy()
+    if mono.size < 2:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-unavailable"}
+
+    sample_step = max(1, int(round(float(sr) / 4000.0)))
+    samples = mono[::sample_step]
+    sample_rate = float(sr) / sample_step
+    max_samples = int(min(max_seconds, samples.size / sample_rate) * sample_rate)
+    samples = samples[:max_samples]
+    hop = max(16, int(round(sample_rate * 0.005)))
+    usable = (samples.size // hop) * hop
+    if usable < hop * 120:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-short"}
+    framed = samples[:usable].reshape(-1, hop)
+    energy = np.sqrt(np.mean(framed.astype(np.float64) ** 2, axis=1) + 1e-12)
+    energy -= np.median(energy)
+    energy = np.maximum(energy, 0.0)
+    onset = np.maximum(np.diff(energy, prepend=energy[0]), 0.0)
+    onset += energy * 0.18
+    onset -= onset.mean()
+    onset = np.maximum(onset, 0.0)
+    peak = float(np.percentile(onset, 99.5)) if onset.size else 0.0
+    if peak <= 1e-8:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-flat"}
+    onset = np.clip(onset / peak, 0.0, 1.0)
+    frame_rate = sample_rate / hop
+
+    hint = float(bpm_hint or 0.0)
+    if 60.0 <= hint <= 200.0:
+        bpm_candidates = np.arange(max(60.0, hint - 4.0), min(200.0, hint + 4.0) + 0.25, 0.25)
+    else:
+        bpm_candidates = np.concatenate((np.arange(60.0, 120.0, 0.5), np.arange(120.0, 200.5, 0.5)))
+
+    best_bpm = 0.0
+    best_period = 0
+    best_score = -1.0
+    lag_scores = {}
+    envelope = onset - onset.mean()
+    norm = float(np.sqrt(np.dot(envelope, envelope)))
+    if norm <= 1e-8:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-flat"}
+    for candidate_bpm in bpm_candidates:
+        lag = max(1, int(round(frame_rate * 60.0 / float(candidate_bpm))))
+        if lag >= envelope.size // 2:
+            continue
+        left = envelope[:-lag]
+        right = envelope[lag:]
+        score = float(np.dot(left, right)) / max(1e-8, norm * float(np.sqrt(np.dot(right, right))))
+        octave_boost = 0.0
+        double_lag = lag * 2
+        if double_lag < envelope.size // 2:
+            double_score = float(np.dot(envelope[:-double_lag], envelope[double_lag:])) / max(1e-8, norm * float(np.sqrt(np.dot(envelope[double_lag:], envelope[double_lag:]))))
+            octave_boost = max(0.0, double_score) * 0.08
+        score += octave_boost
+        lag_scores[lag] = max(score, lag_scores.get(lag, score))
+        if score > best_score:
+            best_score = score
+            best_bpm = float(candidate_bpm)
+            best_period = lag
+
+    if best_period <= 0 or best_bpm <= 0:
+        return {"bpm": 0.0, "anchor": None, "confidence": 0.0, "source": "audio-no-tempo"}
+
+    refined_period = float(best_period)
+    left_score = lag_scores.get(best_period - 1)
+    center_score = lag_scores.get(best_period, best_score)
+    right_score = lag_scores.get(best_period + 1)
+    if left_score is not None and right_score is not None:
+        denominator = left_score - 2.0 * center_score + right_score
+        if abs(denominator) > 1e-9:
+            refined_period += 0.5 * (left_score - right_score) / denominator
+    refined_period = max(1.0, refined_period)
+    best_bpm = frame_rate * 60.0 / refined_period
+    if best_bpm > 150.0:
+        half_period_lag = int(round(refined_period * 2.0))
+        half_score = max(
+            lag_scores.get(half_period_lag - 1, -1.0),
+            lag_scores.get(half_period_lag, -1.0),
+            lag_scores.get(half_period_lag + 1, -1.0),
+        )
+        if half_score >= best_score * 0.40:
+            best_period = half_period_lag
+            refined_period = float(half_period_lag)
+            best_bpm = frame_rate * 60.0 / refined_period
+
+    phase_count = min(best_period, max(4, int(round(best_period))))
+    phase_scores = []
+    for phase in range(phase_count):
+        values = onset[phase::best_period]
+        if values.size:
+            phase_scores.append(float(np.mean(values) + np.max(values) * 0.12))
+        else:
+            phase_scores.append(0.0)
+    beat_phase = int(np.argmax(phase_scores))
+    beat_strength = max(phase_scores) + 1e-12
+    downbeat_scores = []
+    for beat_offset in range(4):
+        phase = (beat_phase + beat_offset * best_period) % (best_period * 4)
+        values = onset[phase::best_period * 4]
+        downbeat_scores.append(float(np.mean(values)) if values.size else 0.0)
+    downbeat_offset = int(np.argmax(downbeat_scores))
+    downbeat_phase = (beat_phase + downbeat_offset * best_period) % (best_period * 4)
+    anchor = downbeat_phase / frame_rate
+    phase_ratio = beat_strength / (float(np.mean(phase_scores)) + 1e-12)
+    downbeat_ratio = (max(downbeat_scores) + 1e-12) / (float(np.mean(downbeat_scores)) + 1e-12)
+    confidence = max(0.0, min(1.0, max(0.0, best_score) * 0.48 + min(0.30, (phase_ratio - 1.0) * 0.12) + min(0.22, (downbeat_ratio - 1.0) * 0.10)))
+    result = {
+        "bpm": best_bpm,
+        "anchor": max(0.0, float(anchor)),
+        "confidence": confidence,
+        "source": "audio-autocorrelation-downbeat",
+        "beat_seconds": 60.0 / best_bpm,
+    }
+    if confidence < 0.35:
+        refined = _refine_audio_beat_grid(wav, sr, bpm_hint=bpm_hint, max_seconds=min(120.0, max_seconds))
+        if refined is not None and refined["confidence"] > confidence:
+            return refined
+    return result
+
+
+def snap_audio_grid(pos, bpm, grid_anchor, label="", trim_label="Trim", audio_cache=None):
+    if not bpm or grid_anchor is None or bpm <= 0:
+        return pos
+    beat = 60.0 / float(bpm)
+    bar = beat * 4.0
+    phrase = bar * 4.0
+    anchor = float(grid_anchor)
+    nearest_phrase = anchor + round((pos - anchor) / phrase) * phrase
+    snapped = nearest_phrase if abs(nearest_phrase - pos) <= bar * 1.5 else anchor + round((pos - anchor) / bar) * bar
+    if audio_cache is not None and label.lower() in ("drop", "chorus") and label != trim_label:
+        wav, sr = audio_cache
+        mono = wav.mean(dim=0)
+        candidates = [snapped + offset * bar for offset in range(-3, 4)]
+        best = snapped
+        best_jump = -1e30
+        for candidate in candidates:
+            if candidate < bar or (candidate + bar) * sr >= mono.numel():
+                continue
+            left = mono[int((candidate - bar) * sr):int(candidate * sr)]
+            right = mono[int(candidate * sr):int((candidate + bar) * sr)]
+            if left.numel() == 0 or right.numel() == 0:
+                continue
+            jump = float((right.square().mean() - left.square().mean() * 1.20).item())
+            if jump > best_jump:
+                best_jump = jump
+                best = candidate
+        snapped = best
+    return max(0.0, float(anchor + round((snapped - anchor) / bar) * bar))
+
+
+def attach_audio_grid(result, wav, sr, bpm=0.0, grid_anchor=None):
+    if grid_anchor is not None and 60.0 <= float(bpm or 0.0) <= 200.0:
+        grid = {
+            "bpm": float(bpm),
+            "anchor": float(grid_anchor),
+            "confidence": 1.0,
+            "source": "metadata-grid",
+            "beat_seconds": 60.0 / float(bpm),
+        }
+    else:
+        grid = infer_audio_beat_grid(wav, sr, bpm_hint=bpm)
+    if grid.get("bpm") <= 0 and 60.0 <= float(bpm or 0.0) <= 200.0:
+        grid["bpm"] = float(bpm)
+    result.grid_bpm = float(grid.get("bpm", 0.0) or 0.0)
+    result.grid_anchor = grid.get("anchor")
+    result.grid_confidence = float(grid.get("confidence", 0.0) or 0.0)
+    result.grid_source = str(grid.get("source", "audio-unavailable"))
+    return grid
+
+
 class _SimpleSeg:
     def __init__(self, start, end, label, energy=0.0, rise=0.0, semantic_hint=None, confidence=None, confidence_source="unknown"):
         self.start = float(start)
@@ -5372,8 +5619,25 @@ def _predict_with_turbo_cuenet(wav, sr, device, genre=""):
         return _SimpleResult(segments)
 def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None, genre=""):
     wav, sr = torchaudio.load(filepath)
+    if grid_anchor is None or not (60.0 <= float(bpm or 0.0) <= 200.0):
+        audio_grid = infer_audio_beat_grid(wav, sr, bpm_hint=bpm)
+    else:
+        audio_grid = {
+            "bpm": float(bpm),
+            "anchor": float(grid_anchor),
+            "confidence": 1.0,
+            "source": "metadata-grid",
+            "beat_seconds": 60.0 / float(bpm),
+        }
+    effective_bpm = float(audio_grid.get("bpm") or 0.0)
+    effective_anchor = audio_grid.get("anchor")
+
     net_res = _predict_with_turbo_cuenet(wav, sr, device, genre)
     if net_res is not None:
+        net_res.grid_bpm = effective_bpm
+        net_res.grid_anchor = effective_anchor
+        net_res.grid_confidence = float(audio_grid.get("confidence", 0.0))
+        net_res.grid_source = str(audio_grid.get("source", "audio-unavailable"))
         return net_res, (wav, sr)
 
     dev = torch.device("cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu")
@@ -5381,7 +5645,12 @@ def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None, genre
         mono = wav.mean(dim=0).to(dev)
         duration = mono.numel() / float(sr)
         if duration < 15.0:
-            return _SimpleResult([_SimpleSeg(0.0, duration, "intro", confidence=0.50, confidence_source="spectral-low-duration")]), (wav, sr)
+            result = _SimpleResult([_SimpleSeg(0.0, duration, "intro", confidence=0.50, confidence_source="spectral-low-duration")])
+            result.grid_bpm = effective_bpm
+            result.grid_anchor = effective_anchor
+            result.grid_confidence = float(audio_grid.get("confidence", 0.0))
+            result.grid_source = str(audio_grid.get("source", "audio-unavailable"))
+            return result, (wav, sr)
 
         hop = 1024
         mel_tf = torchaudio.transforms.MelSpectrogram(
@@ -5406,10 +5675,10 @@ def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None, genre
         active_frames = torch.nonzero(frame_rms > (peak_rms * 0.02), as_tuple=False)
         trim_sec = float(active_frames[0].item() / fps) if active_frames.numel() > 0 else 0.0
 
-        eff_bpm = bpm if (bpm and 60.0 <= bpm <= 200.0) else 128.0
+        eff_bpm = effective_bpm if 60.0 <= effective_bpm <= 200.0 else 128.0
         bar_sec = (60.0 / eff_bpm) * 4.0
         phrase_sec = bar_sec * 4.0
-        anchor = float(grid_anchor) if grid_anchor is not None else (trim_sec if trim_sec >= 1.0 else 0.0)
+        anchor = float(effective_anchor) if effective_anchor is not None else (trim_sec if trim_sec >= 1.0 else 0.0)
         while anchor > bar_sec:
             anchor -= bar_sec
 
@@ -5532,21 +5801,40 @@ def turbo_analyze_track(filepath, device="cpu", bpm=0.0, grid_anchor=None, genre
                 segment_confidence = 0.58
             segments.append(_SimpleSeg(s_t, e_t, lbl, segment_energy, riser, confidence=segment_confidence, confidence_source="spectral-strength"))
 
-        return _SimpleResult(segments), (wav, sr)
+        result = _SimpleResult(segments)
+        result.grid_bpm = effective_bpm
+        result.grid_anchor = effective_anchor
+        result.grid_confidence = float(audio_grid.get("confidence", 0.0))
+        result.grid_source = str(audio_grid.get("source", "audio-unavailable"))
+        return result, (wav, sr)
 def _hex_to_vdj_argb(hc):
     hc = hc.lstrip("#")
     r, g, b = int(hc[0:2], 16), int(hc[2:4], 16), int(hc[4:6], 16)
     return 0xFF000000 | (r << 16) | (g << 8) | b
 
-def inject_xml(xml_text, raw_fp, pois):
+def inject_xml(xml_text, raw_fp, pois, grid_anchor=None):
     esc = raw_fp.replace("&", "&amp;").replace('"', "&quot;").replace("'", "&apos;")
     pat = re.compile(rf'(<Song\b[^>]*\bFilePath="{re.escape(esc)}"[^>]*>)(.*?)(</Song>)', re.DOTALL)
     def repl(m):
         body = re.sub(r'\s*<Poi\b[^>]*\bType="cue"[^>]*/>\s*', "\n  ", m.group(2))
-        lines = "\n".join(
+        if grid_anchor is not None:
+            body = re.sub(r'\s*<Poi\b[^>]*\bType="beatgrid"[^>]*/>\s*', "\n  ", body)
+            phase = f"{float(grid_anchor):.4f}"
+            scan_match = re.search(r'<Scan\b[^>]*/?>', body)
+            if scan_match:
+                scan_tag = scan_match.group(0)
+                if re.search(r'\bPhase="[^"]*"', scan_tag):
+                    updated_scan = re.sub(r'\bPhase="[^"]*"', f'Phase="{phase}"', scan_tag, count=1)
+                else:
+                    updated_scan = re.sub(r'(\s*/?>)$', f' Phase="{phase}"\\1', scan_tag, count=1)
+                body = body[:scan_match.start()] + updated_scan + body[scan_match.end():]
+        poi_lines = [
             f'  <Poi Name="{xml_escape(str(n), {chr(34): "&quot;", chr(39): "&apos;"})}" Pos="{p:.4f}" Num="{i}" Color="{_hex_to_vdj_argb(c)}" Type="cue" />'
             for i, (p, n, c) in enumerate(pois, 1)
-        )
+        ]
+        if grid_anchor is not None:
+            poi_lines.append(f'  <Poi Pos="{float(grid_anchor):.4f}" Type="beatgrid" />')
+        lines = "\n".join(poi_lines)
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
 
@@ -6317,6 +6605,13 @@ class SectionBarOverlay(tk.Toplevel):
             for path, slots in stored_slots.items()
             if isinstance(stored_slots, dict) and isinstance(slots, list)
         } if isinstance(stored_slots, dict) else {}
+        stored_grid_anchors = cfg.get("vdj_grid_anchor_overrides", {})
+        self.grid_anchor_overrides = {
+            track_identity(path): float(anchor)
+            for path, anchor in stored_grid_anchors.items()
+            if isinstance(stored_grid_anchors, dict)
+            and isinstance(anchor, (int, float))
+        } if isinstance(stored_grid_anchors, dict) else {}
         self.pad_style_syncs = {}
         self.cue_sync_pool = ThreadPoolExecutor(max_workers=1)
         self.current_index = max(0, len(self.tracks) - 1)
@@ -6330,6 +6625,11 @@ class SectionBarOverlay(tk.Toplevel):
         self.drag_cue_index = None
         self.drag_cue_deck = None
         self.drag_preview_position = None
+        self.drag_phrase_deck = None
+        self.drag_phrase_marker_time = None
+        self.drag_phrase_original_anchor = None
+        self.phrase_marker_geometry = {}
+        self.phrase_drag_redraw_after = None
         self.drag_start_x = 0
         self.drag_start_y = 0
         self.drag_moved = False
@@ -6850,14 +7150,9 @@ class SectionBarOverlay(tk.Toplevel):
             return self.local_play_start_position + max(0.0, time.monotonic() - self.local_play_started_at)
         return float(self.vdj_states[0].get("position", 0.0)) if self.vdj_states else self.local_play_start_position
 
-    def _flush_player_cues_to_database(self):
-        if not self.player_mode or not self.vdj_states:
-            return True
-        track = self.vdj_states[0].get("track")
-        if not isinstance(track, dict) or not track.get("player_db_dirty"):
-            return True
+    def _flush_track_edits_to_database(self, track):
         filepath = str(track.get("filepath", ""))
-        if self.on_player_export is not None:
+        if self.player_mode and self.on_player_export is not None:
             try:
                 self.on_player_export(track)
             except Exception as exc:
@@ -6869,11 +7164,11 @@ class SectionBarOverlay(tk.Toplevel):
         except (OSError, ValueError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError):
             pass
         if network_connected or is_virtualdj_running():
-            self.draw_status("VirtualDJ is open; player cue changes were not written to database.xml")
+            self.draw_status("VirtualDJ is open; cue and beat-grid changes were not written to database.xml")
             return False
         db_path = get_db_path(filepath)
         if not db_path or not os.path.exists(db_path):
-            self.draw_status("Player cues saved locally; VirtualDJ database was not found")
+            self.draw_status("Cue and beat-grid edits saved locally; VirtualDJ database was not found")
             return False
         try:
             with open(db_path, "r", encoding="utf-8-sig") as source:
@@ -6889,11 +7184,16 @@ class SectionBarOverlay(tk.Toplevel):
                     raw_path = candidate
                     break
             if raw_path is None:
-                self.draw_status("Player cues saved locally; track is not yet present in VirtualDJ database")
+                self.draw_status("Cue and beat-grid edits saved locally; track is not yet present in VirtualDJ database")
                 return False
-            updated_text, updated = inject_xml(xml_text, raw_path, self._resolved_track_cues(track))
+            updated_text, updated = inject_xml(
+                xml_text,
+                raw_path,
+                self._resolved_track_cues(track),
+                track.get("grid_anchor"),
+            )
             if not updated:
-                self.draw_status("Player cues saved locally; VirtualDJ database entry was not updated")
+                self.draw_status("Cue and beat-grid edits saved locally; VirtualDJ database entry was not updated")
                 return False
             backup_path = db_path + ".bak"
             if not os.path.exists(backup_path):
@@ -6908,11 +7208,19 @@ class SectionBarOverlay(tk.Toplevel):
                     os.remove(temp_path)
                 raise
             track["player_db_dirty"] = False
-            self.draw_status("Player cues saved to VirtualDJ database")
+            self.draw_status("Cue and beat-grid edits saved to VirtualDJ database")
             return True
         except (OSError, ET.ParseError, ValueError) as exc:
             self.draw_status(f"Player database save failed: {exc}")
             return False
+
+    def _flush_player_cues_to_database(self):
+        if not self.player_mode or not self.vdj_states:
+            return True
+        track = self.vdj_states[0].get("track")
+        if not isinstance(track, dict) or not track.get("player_db_dirty"):
+            return True
+        return self._flush_track_edits_to_database(track)
 
     def set_local_player_volume(self, value=None):
         try:
@@ -7518,11 +7826,7 @@ class SectionBarOverlay(tk.Toplevel):
         return max(0.0, min(duration, projected)) if duration > 0 else max(0.0, projected)
 
     def _animation_delay(self):
-        try:
-            fps = 60 if int(self.vdj_fps_var.get()) >= 60 else 30
-        except (AttributeError, ValueError, tk.TclError):
-            fps = 60
-        return max(16, round(1000 / fps))
+        return 33
 
     def _refresh_live_deck_play_buttons(self):
         for deck_id, button in self.live_deck_play_buttons.items():
@@ -7534,9 +7838,12 @@ class SectionBarOverlay(tk.Toplevel):
                 ),
                 None,
             )
-            button.configure(
-                text=f"Deck {deck_id} · {'PAUSE' if state and state.get('playing') else 'PLAY'}"
-            )
+            desired_text = f"Deck {deck_id} · {'PAUSE' if state and state.get('playing') else 'PLAY'}"
+            try:
+                if button.cget("text") != desired_text:
+                    button.configure(text=desired_text)
+            except tk.TclError:
+                pass
 
     def _set_phrase_bars(self, phrase_bars):
         phrase_bars = int(phrase_bars)
@@ -7673,7 +7980,7 @@ class SectionBarOverlay(tk.Toplevel):
             None,
         )
         track = state.get("track") if state else None
-        if self.player_mode:
+        if self.player_mode and self.external_playback_state_provider is None:
             position = self._local_player_position()
             playing = bool(self.local_player_playing)
             rate = 1.0 if playing else 0.0
@@ -7684,7 +7991,7 @@ class SectionBarOverlay(tk.Toplevel):
         return (
             position,
             track.get("bpm", 0.0) if isinstance(track, dict) else 0.0,
-            None,
+            track.get("grid_anchor") if isinstance(track, dict) else None,
             playing,
             rate,
         )
@@ -7715,7 +8022,6 @@ class SectionBarOverlay(tk.Toplevel):
         self._refresh_live_deck_play_buttons()
         if self.player_mode and self.vdj_states:
             self._tick_local_player()
-        self._refresh_beat_bar_indicators()
         if (self.player_mode or self.vdj_sync_var.get()) and self.vdj_states:
             needs_view_redraw = False
             for state in self.vdj_states:
@@ -7731,7 +8037,8 @@ class SectionBarOverlay(tk.Toplevel):
                     / dynamic_duration
                     * geometry.get("bar_width", 1.0)
                 )
-                if abs(geometry.get("scene_offset", 0.0)) >= 7.0 or drift_pixels >= 8.0 or abs(dynamic_duration - geometry.get("view_duration", dynamic_duration)) > 0.01:
+                look_ahead_limit = geometry.get("bar_width", 1.0) * 3.0
+                if abs(geometry.get("scene_offset", 0.0)) >= look_ahead_limit - 16.0 or drift_pixels >= look_ahead_limit or abs(dynamic_duration - geometry.get("view_duration", dynamic_duration)) > 0.01:
                     needs_view_redraw = True
                     break
             if needs_view_redraw:
@@ -7756,6 +8063,12 @@ class SectionBarOverlay(tk.Toplevel):
                 if abs(scene_shift) >= 0.05:
                     self.canvas.move(f"lane-scene-{deck}", scene_shift, 0)
                     geometry["scene_offset"] = geometry.get("scene_offset", 0.0) + scene_shift
+                    if deck in self.phrase_marker_geometry:
+                        self.phrase_marker_geometry[deck] = [
+                            (marker_time, marker_x + scene_shift, top, bottom)
+                            for marker_time, marker_x, top, bottom
+                            in self.phrase_marker_geometry[deck]
+                        ]
                 geometry["view_start"] = dynamic_start
                 view_start = dynamic_start
             position = self._display_position(state)
@@ -7814,6 +8127,9 @@ class SectionBarOverlay(tk.Toplevel):
                 self.track_cache[key] = read_vdj_section_track(filepath) if os.path.isfile(filepath) else None
             track = self.track_cache[key]
         if track is not None:
+            grid_override = self.grid_anchor_overrides.get(key)
+            if grid_override is not None:
+                track["grid_anchor"] = grid_override
             if "existing_cues" not in track:
                 track["existing_cues"] = [tuple(cue) for cue in track.get("cues", [])]
             if "vdj_source_has_cues" not in track:
@@ -7851,6 +8167,7 @@ class SectionBarOverlay(tk.Toplevel):
         override_key = track_identity(track["filepath"])
         self.cue_overrides.pop(override_key, None)
         self.cue_slot_overrides.pop(override_key, None)
+        self.grid_anchor_overrides.pop(override_key, None)
         auto_generated = self.cfg.get("vdj_auto_generated", {})
         if isinstance(auto_generated, dict):
             for saved_path in list(auto_generated):
@@ -7859,6 +8176,7 @@ class SectionBarOverlay(tk.Toplevel):
                     save_config(self.cfg)
         stored = self.cfg.get("vdj_cue_overrides", {})
         stored_slots = self.cfg.get("vdj_cue_slots", {})
+        stored_grid_anchors = self.cfg.get("vdj_grid_anchor_overrides", {})
         changed = False
         if isinstance(stored, dict):
             for saved_path in list(stored):
@@ -7869,6 +8187,11 @@ class SectionBarOverlay(tk.Toplevel):
             for saved_path in list(stored_slots):
                 if track_identity(saved_path) == override_key:
                     stored_slots.pop(saved_path, None)
+                    changed = True
+        if isinstance(stored_grid_anchors, dict):
+            for saved_path in list(stored_grid_anchors):
+                if track_identity(saved_path) == override_key:
+                    stored_grid_anchors.pop(saved_path, None)
                     changed = True
         if changed:
             save_config(self.cfg)
@@ -8208,11 +8531,24 @@ class SectionBarOverlay(tk.Toplevel):
     def _cue_edit_key(deck, track):
         return f"{int(deck)}:{track_identity(track.get('filepath'))}"
 
+    def _store_grid_anchor_override(self, filepath, grid_anchor):
+        key = track_identity(filepath)
+        anchor = float(grid_anchor)
+        self.grid_anchor_overrides[key] = anchor
+        stored = self.cfg.get("vdj_grid_anchor_overrides")
+        if not isinstance(stored, dict):
+            stored = {}
+            self.cfg["vdj_grid_anchor_overrides"] = stored
+        stored[str(filepath)] = anchor
+        save_config(self.cfg)
+
     def _begin_cue_edit(self, deck, track):
         key = self._cue_edit_key(deck, track)
         if key not in self.cue_edit_originals:
             self.cue_edit_originals[key] = {
                 "deck": int(deck), "track": track, "clear": False,
+                "grid_anchor_changed": False,
+                "original_grid_anchor": track.get("grid_anchor"),
                 "original_cues": [tuple(cue) for cue in track.get("cues", [])],
                 "original_slots": list(track.get("cue_slots", [])),
                 "original_color_overrides": list(track.get("cue_color_overrides", [])),
@@ -8441,12 +8777,12 @@ class SectionBarOverlay(tk.Toplevel):
             for key, pending in list(self.pending_cue_edits.items()):
                 deck = pending["deck"]
                 track = pending["track"]
-                if self.player_mode:
+                if pending.get("grid_anchor_changed") and track.get("grid_anchor") is not None:
+                    self._store_grid_anchor_override(track.get("filepath", ""), track["grid_anchor"])
+                if self.player_mode or not self.vdj_sync_var.get():
                     track["player_db_dirty"] = True
-                    if not self._flush_player_cues_to_database():
+                    if not self._flush_track_edits_to_database(track):
                         return False
-                elif not self.vdj_sync_var.get():
-                    pass
                 else:
                     snapshot = self._resolved_track_cues(track)
                     state = next((item for item in self.vdj_states if int(item.get("deck", 0)) == int(deck)), None)
@@ -8462,7 +8798,7 @@ class SectionBarOverlay(tk.Toplevel):
             return False
         self._refresh_cue_editor_buttons()
         self.draw()
-        self.draw_status("Cue edits saved")
+        self.draw_status("Cue and beat-grid edits saved")
         return True
 
     def revert_pending_cue_edits(self):
@@ -8470,6 +8806,7 @@ class SectionBarOverlay(tk.Toplevel):
             return
         for pending in list(self.pending_cue_edits.values()):
             track = pending["track"]
+            track["grid_anchor"] = pending.get("original_grid_anchor")
             track["cues"] = [tuple(cue) for cue in pending["original_cues"]]
             track["cue_slots"] = list(pending["original_slots"])
             track["cue_color_overrides"] = list(pending["original_color_overrides"])
@@ -8902,6 +9239,16 @@ class SectionBarOverlay(tk.Toplevel):
                     return 0, int(preview.group(1))
         return None
 
+    def _phrase_marker_at_pointer(self, event):
+        closest = None
+        for deck, markers in self.phrase_marker_geometry.items():
+            for marker_time, marker_x, triangle_top, triangle_bottom in markers:
+                if triangle_top <= event.y <= triangle_bottom and abs(event.x - marker_x) <= 9:
+                    distance = abs(event.x - marker_x)
+                    if closest is None or distance < closest[0]:
+                        closest = (distance, deck, marker_time)
+        return None if closest is None else (closest[1], closest[2])
+
     def _toggle_vdj_deck(self, deck):
         if self.player_mode:
             self._toggle_local_player()
@@ -9196,6 +9543,23 @@ class SectionBarOverlay(tk.Toplevel):
         self.click_seek_deck = None
         self.click_seek_geometry = None
         self.seek_preview_position = None
+        phrase_hit = self._phrase_marker_at_pointer(event)
+        if phrase_hit is not None:
+            deck, marker_time = phrase_hit
+            state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+            track = state.get("track") if state else (self.tracks[self.current_index] if deck == 0 and self.tracks else None)
+            if track and 30.0 <= float(track.get("bpm", 0.0) or 0.0) <= 300.0:
+                self.drag_phrase_deck = deck
+                self.drag_phrase_marker_time = float(marker_time)
+                self.drag_phrase_original_anchor = float(track.get("grid_anchor") or 0.0)
+                self._begin_cue_edit(deck, track)
+                key = self._cue_edit_key(deck, track)
+                self.pending_cue_edits[key] = self.cue_edit_originals[key]
+                self.pending_cue_edits[key]["grid_anchor_changed"] = True
+                self.canvas.focus_set()
+                self.canvas.config(cursor="sb_h_double_arrow")
+                self._refresh_cue_editor_buttons()
+                return
         cue_hit = self._cue_at_pointer(event)
         if cue_hit is not None:
             self.drag_cue_deck, self.drag_cue_index = cue_hit
@@ -9224,6 +9588,19 @@ class SectionBarOverlay(tk.Toplevel):
     def resize_lane(self, event):
         if abs(event.x - self.drag_start_x) + abs(event.y - self.drag_start_y) >= 4:
             self.drag_moved = True
+        if self.drag_moved and self.drag_phrase_deck is not None:
+            state = next((item for item in self.vdj_states if item.get("deck") == self.drag_phrase_deck), None)
+            track = state.get("track") if state else (self.tracks[self.current_index] if self.drag_phrase_deck == 0 and self.tracks else None)
+            geometry = self.playhead_geometry.get(self.drag_phrase_deck)
+            if track is None or geometry is None:
+                return
+            pointer_time = geometry["view_start"] + ((event.x - geometry["bar_x0"]) / geometry["bar_width"]) * geometry["view_duration"]
+            delta = pointer_time - float(self.drag_phrase_marker_time)
+            track["grid_anchor"] = float(self.drag_phrase_original_anchor) + delta
+            self.draw_status(f"Beat grid anchor {float(track['grid_anchor']):.4f}s · Save to keep")
+            if self.phrase_drag_redraw_after is None:
+                self.phrase_drag_redraw_after = self.after(16, self._redraw_phrase_drag)
+            return
         if self.drag_moved and self.click_seek_deck is not None and self.click_seek_geometry is not None:
             geometry = self.click_seek_geometry
             state = next((item for item in self.vdj_states if item.get("deck") == self.click_seek_deck), None)
@@ -9280,7 +9657,32 @@ class SectionBarOverlay(tk.Toplevel):
         self.deck_split_ratio = max(0.2, min(0.8, event.x / width))
         self.draw()
 
+    def _redraw_phrase_drag(self):
+        self.phrase_drag_redraw_after = None
+        self.draw()
+
     def finish_lane_resize(self, event=None):
+        if self.drag_phrase_deck is not None:
+            if self.phrase_drag_redraw_after is not None:
+                try:
+                    self.after_cancel(self.phrase_drag_redraw_after)
+                except tk.TclError:
+                    pass
+                self.phrase_drag_redraw_after = None
+            deck = self.drag_phrase_deck
+            state = next((item for item in self.vdj_states if item.get("deck") == deck), None)
+            track = state.get("track") if state else (self.tracks[self.current_index] if deck == 0 and self.tracks else None)
+            if track is not None and not self.drag_moved:
+                key = self._cue_edit_key(deck, track)
+                self.pending_cue_edits.pop(key, None)
+                self.cue_edit_originals.pop(key, None)
+            self.drag_phrase_deck = None
+            self.drag_phrase_marker_time = None
+            self.drag_phrase_original_anchor = None
+            self.canvas.config(cursor="crosshair")
+            self._refresh_cue_editor_buttons()
+            self.draw()
+            return
         if self.pending_deck_control is not None:
             self.seek_preview_position = None
             self.click_seek_geometry = None
@@ -9361,7 +9763,7 @@ class SectionBarOverlay(tk.Toplevel):
             self.draw_status("move over the bar to inspect time")
 
     def show_hover_time(self, event):
-        if self.drag_cue_index is not None or self.resizing_lanes:
+        if self.drag_cue_index is not None or self.drag_phrase_deck is not None or self.resizing_lanes:
             return
         if self._deck_control_at_pointer(event) is not None:
             self.canvas.config(cursor="hand2")
@@ -9380,6 +9782,12 @@ class SectionBarOverlay(tk.Toplevel):
                 confidence_text = f" · {confidence * 100:.0f}% confidence" if isinstance(confidence, (int, float)) else ""
                 self.draw_status(f"Click to jump to {cues[cue_index][1]} at {self._time_text(cues[cue_index][0])}{confidence_text}")
                 return
+        phrase_hit = self._phrase_marker_at_pointer(event)
+        if phrase_hit is not None:
+            _deck, marker_time = phrase_hit
+            self.canvas.config(cursor="sb_h_double_arrow")
+            self.draw_status(f"Drag phrase marker at {self._time_text(marker_time)} to shift the entire beat grid; Save keeps it")
+            return
         if self._cue_at_pointer(event) is not None:
             self.canvas.config(cursor="sb_h_double_arrow")
             self.draw_status("Click to rename; drag to move; right-click to delete")
@@ -9546,9 +9954,10 @@ class SectionBarOverlay(tk.Toplevel):
             "bar_x0": bar_x0, "bar_width": bar_width, "top": top, "bottom": bottom,
             "view_start": view_start, "view_duration": view_duration, "scene_offset": 0.0,
         }
-        overscan_seconds = (8.0 / max(1.0, bar_width)) * view_duration
-        render_start = max(0.0, view_start - overscan_seconds)
-        render_end = min(duration, view_end + overscan_seconds)
+        behind_seconds = (32.0 / max(1.0, bar_width)) * view_duration
+        ahead_seconds = ((bar_width * 3.0) / max(1.0, bar_width)) * view_duration
+        render_start = max(0.0, view_start - behind_seconds)
+        render_end = min(duration, view_end + ahead_seconds)
         def draw_region(region_start, region_end, label, color, index, draw_marker):
             visible_start = max(region_start, render_start)
             visible_end = min(region_end, render_end)
@@ -9776,6 +10185,11 @@ class SectionBarOverlay(tk.Toplevel):
                     break
                 if phrase_time >= render_start:
                     phrase_x = bar_x0 + ((phrase_time - view_start) / view_duration) * bar_width
+                    marker_deck = int(deck_id) if deck_id is not None else 0
+                    marker_tag = f"phrase-marker-{marker_deck}"
+                    self.phrase_marker_geometry.setdefault(marker_deck, []).append(
+                        (float(phrase_time), float(phrase_x), float(marker_tip_y), float(marker_base_y + 2))
+                    )
                     self.canvas.create_line(
                         phrase_x,
                         top - 1,
@@ -9784,6 +10198,7 @@ class SectionBarOverlay(tk.Toplevel):
                         fill="#3EC7FF",
                         width=2,
                         dash=(6, 3),
+                        tags=(marker_tag,),
                     )
                     self.canvas.create_polygon(
                         phrase_x,
@@ -9795,6 +10210,7 @@ class SectionBarOverlay(tk.Toplevel):
                         fill="#FF3B4F",
                         outline="#FFFFFF",
                         width=1,
+                        tags=(marker_tag,),
                     )
                     if phrase_seconds / max(view_duration, 0.001) * bar_width >= 34 and phrase_number >= 0:
                         self.canvas.create_text(
@@ -9875,6 +10291,7 @@ class SectionBarOverlay(tk.Toplevel):
             return
         self.canvas.delete("all")
         self.playhead_geometry = {}
+        self.phrase_marker_geometry = {}
         self._update_window_title()
         self.last_scroll_refresh_at = time.monotonic()
         width = max(1, self.canvas.winfo_width())
@@ -10504,7 +10921,7 @@ class StandaloneDualDeckPlayer(tk.Toplevel):
         return (
             engine.current_position(),
             track.get("bpm", 0.0) if isinstance(track, dict) else 0.0,
-            None,
+            track.get("grid_anchor") if isinstance(track, dict) else None,
             bool(engine.playing),
             engine.speed if engine.playing else 0.0,
         )
@@ -20032,11 +20449,49 @@ class AutoCueApp:
                         continue
 
                     res, audio_cache = item_res
+                    if (
+                        res is not None
+                        and meta.get("grid_anchor") is None
+                        and getattr(res, "grid_anchor", None) is not None
+                        and float(getattr(res, "grid_confidence", 0.0) or 0.0) >= 0.35
+                    ):
+                        meta["grid_anchor"] = float(res.grid_anchor)
+                        if float(getattr(res, "grid_bpm", 0.0) or 0.0) > 0:
+                            meta["bpm"] = float(res.grid_bpm)
+                        self.log(
+                            f"  -> Audio grid ({os.path.basename(fp)}): "
+                            f"{meta['bpm']:.2f} BPM · anchor {meta['grid_anchor']:.3f}s · "
+                            f"{getattr(res, 'grid_source', 'audio')} · "
+                            f"{float(getattr(res, 'grid_confidence', 0.0)):.0%} confidence"
+                        )
                     cues = refine_labels(res.segments, self.cfg["cues"], profile, include_confidence=True) if (do_cues and res is not None) else []
                     cues = apply_cue_placement_template(cues, self.cue_template_var.get(), self.cfg["cues"])
+                    use_vdj_grid = False
+                    if ent is not None:
+                        song = ent[1]
+                        scan = song.find("Scan")
+                        use_vdj_grid = bool(scan is not None and scan.get("Phase")) or any(
+                            marker.get("Type") == "beatgrid"
+                            or (marker.get("Type") == "automix" and marker.get("Point") == "cutStart")
+                            for marker in song.findall("Poi")
+                        )
                     snapped_details = [
                         (
-                            p if (ent is None or n == trim_label) else snap_grid(p, ent[1], n, trim_label, audio_cache),
+                            (
+                                snap_grid(p, ent[1], n, trim_label, audio_cache)
+                                if use_vdj_grid and n != trim_label
+                                else                                snap_audio_grid(
+                                    p,
+                                    meta.get("bpm", 0.0),
+                                    meta.get("grid_anchor"),
+
+                                    n,
+                                    trim_label,
+                                    audio_cache,
+                                )
+                                if n != trim_label
+                                else p
+                            ),
                             n,
                             PAD_SLOT_COLORS[idx % len(PAD_SLOT_COLORS)] if use_slot_colors else c,
                             cue_confidence,

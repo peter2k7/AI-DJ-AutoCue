@@ -136,6 +136,32 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             self.assertTrue(cuda_launcher.runtime_is_suitable("cuda"))
             self.assertFalse(cuda_launcher.runtime_is_suitable("directml"))
 
+    def test_audio_beat_grid_recovers_bpm_downbeat_and_anchor(self):
+        import torch
+
+        sample_rate = 11025
+        bpm = 120.0
+        anchor = 0.37
+        duration = 20.0
+        samples = torch.zeros(1, int(sample_rate * duration))
+        beat = 60.0 / bpm
+        for beat_index in range(int((duration - anchor) / beat) + 1):
+            start = int((anchor + beat_index * beat) * sample_rate)
+            length = int(0.035 * sample_rate)
+            amplitude = 1.0 if beat_index % 4 == 0 else 0.55
+            if start + length >= samples.shape[1]:
+                break
+            envelope = torch.exp(-torch.arange(length, dtype=torch.float32) / max(1, length / 5))
+            samples[0, start:start + length] += envelope * amplitude
+        grid = app.infer_audio_beat_grid(samples, sample_rate)
+        self.assertAlmostEqual(grid["bpm"], bpm, delta=0.75)
+        self.assertAlmostEqual(grid["anchor"], anchor, delta=0.06)
+        self.assertGreater(grid["confidence"], 0.35)
+
+    def test_audio_grid_snap_works_without_virtualdj_song_element(self):
+        self.assertAlmostEqual(app.snap_audio_grid(8.42, 120.0, 0.37, "Verse"), 8.37, delta=0.001)
+        self.assertAlmostEqual(app.snap_audio_grid(0.01, 120.0, 0.0, "Trim", "Trim"), 0.0, delta=0.001)
+
     def test_beat_bar_position_tracks_four_beat_grid(self):
         beat = 0.5
         self.assertEqual(app._beat_bar_position(0.0, 120.0, 0.0), (1, 1))
@@ -223,6 +249,37 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertTrue(result["alternates"])
         self.assertTrue(all(0.0 <= item["confidence"] <= 1.0 for item in result["drops"]))
 
+    def test_phrase_scorer_does_not_hallucinate_long_phrases_from_noise(self):
+        random = np.random.default_rng(9)
+        beat_features = random.normal(size=(384, 6)).astype(np.float32)
+        beat_novelty = (random.random(384) * 0.15).astype(np.float32)
+        result = app._score_phrase_hypotheses(
+            beat_features,
+            beat_novelty,
+            bpm=120.0,
+            grid_anchor=0.0,
+            duration=192.0,
+            cue_times=[],
+        )
+        self.assertIn(result["phrase_bars"], (4, 8, 16))
+
+    def test_phrase_scorer_keeps_strong_sparse_32_bar_phrases(self):
+        beat_features = np.zeros((512, 6), dtype=np.float32)
+        beat_novelty = np.zeros(512, dtype=np.float32)
+        for start in range(0, 512, 128):
+            beat_features[start:start + 64, 0] = 1.0
+            beat_features[start + 64:start + 128, 1] = 1.0
+            beat_novelty[start] = 1.0
+        result = app._score_phrase_hypotheses(
+            beat_features,
+            beat_novelty,
+            bpm=120.0,
+            grid_anchor=0.0,
+            duration=256.0,
+            cue_times=[],
+        )
+        self.assertEqual(result["phrase_bars"], 32)
+
     def test_phrase_analysis_returns_local_audio_structure(self):
         import torch
 
@@ -308,7 +365,7 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
             self.assertTrue(os.path.exists(destination))
             write_cues.assert_called_once()
 
-    def test_player_bar_counters_start_at_song_zero(self):
+    def test_player_bar_counters_use_saved_grid_anchor(self):
         overlay = types.SimpleNamespace(
             vdj_states=[{
                 "deck": 1,
@@ -316,12 +373,35 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
                 "playing": True,
             }],
             player_mode=True,
+            external_playback_state_provider=None,
             local_player_playing=True,
-            _local_player_position=lambda: 4.0,
+            _local_player_position=lambda: 68.0,
         )
         playback = app.SectionBarOverlay._beat_indicator_playback(overlay, 1)
-        self.assertEqual(playback[:3], (4.0, 120.0, None))
+        self.assertEqual(playback[:3], (68.0, 120.0, 64.0))
         self.assertEqual(app._beat_bar_position(playback[0], playback[1], playback[2]), (3, 1))
+
+    def test_player_bar_counter_tracks_external_playback_state(self):
+        state = {
+            "deck": 1,
+            "track": {"bpm": 120.0, "grid_anchor": 0.0},
+            "position": 18.0,
+            "duration": 120.0,
+            "velocity": 1.0,
+            "playing": True,
+            "sampled_at": 0.0,
+        }
+        overlay = types.SimpleNamespace(
+            vdj_states=[state],
+            player_mode=True,
+            external_playback_state_provider=lambda: (18.0, True, 1.0),
+            local_player_playing=False,
+            _local_player_position=lambda: 0.0,
+            _display_position=lambda _state: 18.0,
+        )
+        playback = app.SectionBarOverlay._beat_indicator_playback(overlay, 1)
+        self.assertEqual(playback, (18.0, 120.0, 0.0, True, 1.0))
+        self.assertEqual(app._beat_bar_position(*playback[:3]), (10, 1))
 
     def test_dual_deck_counter_uses_deck_engine_timing(self):
         engine = types.SimpleNamespace(
@@ -366,13 +446,71 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertEqual(app._phrase_position(phase[0]), (2, 1))
 
     def test_inject_xml_replaces_only_cues_and_preserves_other_poi(self):
-        xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
+        xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Scan Bpm="0.500000" Phase="0.0" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
         updated, count = app.inject_xml(xml, r"\Music\mix.mp3", [(1.25, "Intro", "#00FF66"), (8.5, "Drop", "#FF3300")])
         self.assertEqual(count, 1)
         self.assertIn('Type="beatgrid"', updated)
         self.assertNotIn('Name="Old"', updated)
         self.assertIn('Name="Intro" Pos="1.2500" Num="1"', updated)
         self.assertIn('Name="Drop" Pos="8.5000" Num="2"', updated)
+
+        updated_anchor, count = app.inject_xml(
+            updated,
+            r"\Music\mix.mp3",
+            [(1.25, "Intro", "#00FF66")],
+            grid_anchor=0.375,
+        )
+        self.assertEqual(count, 1)
+        self.assertNotIn('Pos="0.0" Type="beatgrid"', updated_anchor)
+        self.assertIn('Pos="0.3750" Type="beatgrid"', updated_anchor)
+        self.assertIn('Bpm="0.500000" Phase="0.3750"', updated_anchor)
+
+    def test_phrase_marker_only_drags_from_bottom_triangle(self):
+        overlay = object.__new__(app.SectionBarOverlay)
+        overlay.phrase_marker_geometry = {1: [(8.0, 100.0, 88.0, 100.0)]}
+        self.assertIsNone(overlay._phrase_marker_at_pointer(types.SimpleNamespace(x=100, y=70)))
+        self.assertEqual(
+            overlay._phrase_marker_at_pointer(types.SimpleNamespace(x=103, y=94)),
+            (1, 8.0),
+        )
+
+    def test_offline_track_edit_flushes_anchor_to_virtualdj_database(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            filepath = os.path.join(temp_dir, "mix.mp3")
+            database = os.path.join(temp_dir, "database.xml")
+            with open(database, "w", encoding="utf-8") as target:
+                target.write(
+                    f'<VirtualDJ_Database Version="2026">\n'
+                    f'  <Song FilePath="{filepath}">\n'
+                    f'    <Scan Bpm="0.500000" Phase="0.1000" />\n'
+                    f'    <Poi Name="Old" Pos="2.0" Num="1" Color="4278190080" Type="cue" />\n'
+                    f'  </Song>\n'
+                    f'</VirtualDJ_Database>'
+                )
+            overlay = object.__new__(app.SectionBarOverlay)
+            overlay.player_mode = False
+            overlay.on_player_export = None
+            overlay.vdj_port_var = FakeVar(80)
+            overlay.vdj_token_var = FakeVar("")
+            overlay.cfg = {"cues": app.DEFAULT_CUE_STYLES, "color_mode": "section"}
+            overlay.draw_status = lambda _message: None
+            overlay._vdj_query = mock.Mock(side_effect=OSError("offline"))
+            track = {
+                "filepath": filepath,
+                "grid_anchor": 0.375,
+                "cues": [(1.0, "Intro", "#00FF66")],
+                "cue_slots": [1],
+                "player_db_dirty": True,
+            }
+            with mock.patch.object(app, "get_db_path", return_value=database), \
+                    mock.patch.object(app, "is_virtualdj_running", return_value=False):
+                self.assertTrue(overlay._flush_track_edits_to_database(track))
+            with open(database, "r", encoding="utf-8-sig") as source:
+                saved = source.read()
+            self.assertIn('Phase="0.3750"', saved)
+            self.assertIn('Pos="0.3750" Type="beatgrid"', saved)
+            self.assertIn('Name="Intro" Pos="1.0000"', saved)
+            self.assertFalse(track["player_db_dirty"])
 
     def test_safe_stem_fft_patches_bag_of_models_children(self):
         class Child:
