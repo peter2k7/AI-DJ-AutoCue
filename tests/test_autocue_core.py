@@ -501,9 +501,19 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             local_skins = os.path.join(temp_dir, "VirtualDJ", "Skins")
             os.makedirs(os.path.join(local_skins, "Default"))
-            with mock.patch.dict(app.os.environ, {"LOCALAPPDATA": temp_dir}), \
+            with mock.patch.object(app.os, "name", "nt"), \
+                    mock.patch.dict(app.os.environ, {"LOCALAPPDATA": temp_dir}), \
                     mock.patch.object(app, "get_db_path", return_value=r"D:\VirtualDJ\database.xml"):
                 self.assertEqual(app.get_virtualdj_skins_dir(), local_skins)
+
+    def test_vdj_skin_directory_uses_macos_library_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir, \
+                mock.patch.object(app.os, "name", "posix"), \
+                mock.patch.object(app.os, "path", os.path), \
+                mock.patch.dict(app.os.environ, {"HOME": temp_dir, "LOCALAPPDATA": temp_dir}), \
+                mock.patch.object(app, "get_db_path", return_value=""):
+            expected = os.path.expanduser("~/Library/Application Support/VirtualDJ/Skins")
+            self.assertEqual(app.get_virtualdj_skins_dir(), expected)
 
     def test_vdj_skin_directory_follows_detected_database_home_without_local_skins(self):
         with tempfile.TemporaryDirectory() as temp_dir:
