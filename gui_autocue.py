@@ -26,6 +26,7 @@ import time
 import types
 import ctypes
 from ctypes import wintypes
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,7 +39,7 @@ import numpy as np
 import torch
 import torchaudio
 import allin1_infer
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageGrab, ImageTk
 from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, GEOB, ID3NoHeaderError
 from mutagen.flac import FLAC
@@ -997,16 +998,16 @@ class BeatBarIndicator(tk.Canvas):
                 self,
                 textvariable=self.phrase_bars_var,
                 command=self._cycle_phrase_bars,
-                width=39,
-                height=22,
-                corner_radius=7,
+                width=34,
+                height=20,
+                corner_radius=6,
                 fg_color="#2A3442",
                 hover_color="#34465A",
                 text_color="#FFFFFF",
                 bg_color=_widget_background(master),
                 font=("Segoe UI", 7, "bold"),
             )
-            self.phrase_bars_button.place(x=53, y=20)
+            self.phrase_bars_button.place(x=118, y=4)
         else:
             self.phrase_bars_button = ttk.Button(
                 self,
@@ -1201,15 +1202,16 @@ class BeatBarIndicator(tk.Canvas):
                 joinstyle="round",
             )
         if self.compact:
-            led_width = 14
-            led_height = 11
-            led_top = 5
-            led_left = 10
-            led_gap = 5
-        else:
             led_width = 10
-            led_height = min(16, max(10, height - 14))
-            led_top = (height - led_height) / 2.0
+            led_height = 9
+            led_top = 5
+            led_left = 7
+            led_gap = 4
+        else:
+            short = height < 48
+            led_width = 10
+            led_height = min(12 if short else 16, max(8, height - (10 if short else 14)))
+            led_top = 5 if short else (height - led_height) / 2.0
             led_left = 7
             led_gap = 3
         for index in range(4):
@@ -1241,15 +1243,7 @@ class BeatBarIndicator(tk.Canvas):
             phrase_counter = f"PHR {phrase:02d}"
         if self.compact:
             self.create_text(
-                8,
-                31,
-                anchor="w",
-                text="Bars:",
-                fill=THEME["muted"],
-                font=("Segoe UI", 7, "bold"),
-            )
-            self.create_text(
-                90,
+                74,
                 10,
                 anchor="w",
                 text=f"P{phrase:02d}" if phase is not None else "P—",
@@ -1257,24 +1251,54 @@ class BeatBarIndicator(tk.Canvas):
                 font=("Segoe UI", 7, "bold"),
             )
             self.create_text(
-                8,
-                55,
+                7,
+                28,
                 anchor="w",
-                text=f"BEAT {total_beat:03d}" if phase is not None else "BEAT —",
+                text=f"BT {total_beat:03d}" if phase is not None else "BT —",
                 fill="#FFFFFF" if phase is not None else THEME["muted"],
-                font=("Segoe UI", 8, "bold"),
+                font=("Segoe UI", 7, "bold"),
             )
             self.create_text(
-                66,
-                55,
+                65,
+                28,
                 anchor="w",
-                text=(
-                    f"BAR {_bar_count_text(total_beat)}"
-                    if phase is not None
-                    else "BAR —"
-                ),
+                text=(f"BAR {_bar_count_text(total_beat)}" if phase is not None else "BAR —"),
                 fill="#FFFFFF" if phase is not None else THEME["muted"],
-                font=("Segoe UI", 8, "bold"),
+                font=("Segoe UI", 7, "bold"),
+            )
+            return
+        if height < 48:
+            self.create_text(
+                62,
+                9,
+                anchor="w",
+                text="Phrase:",
+                fill=THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.create_text(
+                62,
+                29,
+                anchor="w",
+                text=beat_counter,
+                fill="#FFFFFF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.create_text(
+                104,
+                29,
+                anchor="w",
+                text=bar_counter,
+                fill="#FFFFFF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
+            )
+            self.create_text(
+                145,
+                29,
+                anchor="w",
+                text=phrase_counter,
+                fill="#58A6FF" if phase is not None else THEME["muted"],
+                font=("Segoe UI", 7, "bold"),
             )
             return
         self.create_text(
@@ -2603,7 +2627,7 @@ def fetch_online_track_artwork(
                 )
                 request = urllib.request.Request(
                     f"https://musicbrainz.org/ws/2/recording/?{params}",
-                    headers={"User-Agent": "AI-DJ-AutoCue/2.0"},
+                    headers={"User-Agent": "AI-DJ-AutoCue/3.0"},
                 )
                 try:
                     with urllib.request.urlopen(request, timeout=5.0) as response:
@@ -2620,7 +2644,7 @@ def fetch_online_track_artwork(
                         continue
                     cover_request = urllib.request.Request(
                         f"https://coverartarchive.org/release/{release_id}/front-250",
-                        headers={"User-Agent": "AI-DJ-AutoCue/2.0"},
+                        headers={"User-Agent": "AI-DJ-AutoCue/3.0"},
                     )
                     try:
                         with urllib.request.urlopen(cover_request, timeout=5.0) as response:
@@ -2646,7 +2670,7 @@ def fetch_online_track_artwork(
                     })
                     request = urllib.request.Request(
                         f"https://itunes.apple.com/search?{params}",
-                        headers={"User-Agent": "AI-DJ-AutoCue/2.0"},
+                        headers={"User-Agent": "AI-DJ-AutoCue/3.0"},
                     )
                     with urllib.request.urlopen(request, timeout=5.0) as response:
                         payload = json.loads(response.read().decode("utf-8"))
@@ -2661,7 +2685,7 @@ def fetch_online_track_artwork(
                         cover_url = re.sub(r"/\d+x\d+bb\.jpg", "/600x600bb.jpg", cover_url)
                         cover_request = urllib.request.Request(
                             cover_url,
-                            headers={"User-Agent": "AI-DJ-AutoCue/2.0"},
+                            headers={"User-Agent": "AI-DJ-AutoCue/3.0"},
                         )
                         try:
                             with urllib.request.urlopen(cover_request, timeout=5.0) as response:
@@ -4033,8 +4057,8 @@ def load_config():
             "workflow_presets", "selected_workflow_preset", "cue_template", "ui_main_geometry", "ui_last_tab", "watched_libraries", "watch_enabled",
             "watch_auto_process", "watch_interval", "watch_file_state", "vdj_sync_overlay",
             "vdj_deck_count", "vdj_layout", "vdj_opacity", "vdj_opacity_levels", "vdj_zoom_levels",
-            "vdj_scale_levels", "vdj_waveform_style", "vdj_readability_mode", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_snap_cue_edits", "vdj_split_ratio",
-            "vdj_window_geometries", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_cue_overrides", "vdj_cue_slots", "vdj_grid_anchor_overrides", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode", "vdj_player_volume", "vdj_player_muted", "vdj_audio_device",
+            "vdj_scale_levels", "vdj_waveform_style", "vdj_readability_mode", "vdj_fps", "vdj_poll_hz", "vdj_beat_marks", "vdj_beat_line_weight", "vdj_phrase_bars", "vdj_snap_cue_edits", "vdj_split_ratio",
+            "vdj_window_geometries", "vdj_compact_label_geometries", "vdj_compact_label_scale", "vdj_compact_label_deck_scales", "vdj_compact_label_deck_offsets", "vdj_compact_label_time_offsets", "vdj_compact_label_zoom_refs", "vdj_compact_label_needles", "vdj_compact_label_pps", "vdj_compact_label_cue_pixels", "vdj_topmost", "vdj_port", "vdj_bearer", "vdj_waveform_label_skin", "vdj_cue_overrides", "vdj_cue_slots", "vdj_grid_anchor_overrides", "vdj_auto_turbo", "vdj_auto_generated", "vdj_link_deck_scales", "vdj_player_mode", "vdj_player_volume", "vdj_player_muted", "vdj_audio_device",
         ):
             if opt_key in data:
                 cfg[opt_key] = data[opt_key]
@@ -5838,6 +5862,373 @@ def inject_xml(xml_text, raw_fp, pois, grid_anchor=None):
         return f"{m.group(1)}{body.rstrip()}\n{lines}\n {m.group(3)}"
     return pat.subn(repl, xml_text, count=1)
 
+def sanitize_vdj_skin_xml(xml_text):
+    xml_text = re.sub(
+        r'&(?![A-Za-z]+;|#\d+;|#x[0-9A-Fa-f]+;)',
+        "&amp;",
+        xml_text,
+    )
+    attribute_pattern = re.compile(
+        r'\s+([A-Za-z_:][\w:.-]*)\s*=\s*(["\'])(.*?)\2',
+        re.DOTALL,
+    )
+
+    def sanitize_tag(match):
+        seen = set()
+
+        def keep_first(attribute):
+            name = attribute.group(1).casefold()
+            if name in seen:
+                return ""
+            seen.add(name)
+            return attribute.group(0)
+
+        tag = attribute_pattern.sub(keep_first, match.group(0))
+        return re.sub(
+            r'(["\'])([A-Za-z_:][\w:.-]*=)',
+            r'\1 \2',
+            tag,
+        )
+
+    return re.sub(r'<(?![!?/])[^>]+>', sanitize_tag, xml_text)
+
+
+def enable_vdj_waveform_cue_labels(xml_text, skin_name=None, sanitize=True):
+    if sanitize:
+        xml_text = sanitize_vdj_skin_xml(xml_text)
+    label_tag = '<text dx="+18" dy="+12" weight="bold" size="15" visibility="var_equal \'@$aicueLabels\' 1"/>'
+    wave_pattern = re.compile(
+        r'(<(?P<tag>rhythmzone|scratchwave|define)\b[^>]*>)(?P<body>.*?)(</(?P=tag)>)',
+        re.IGNORECASE | re.DOTALL,
+    )
+    cue_pattern = re.compile(r'(<cue\b[^>]*>)(.*?)(</cue\s*>)', re.IGNORECASE | re.DOTALL)
+    text_pattern = re.compile(r'<text\b[^>]*/\s*>', re.IGNORECASE)
+    patched_cues = 0
+
+    def patch_waveform(match):
+        nonlocal patched_cues
+
+        body = match.group("body")
+        waveform_type = match.group("tag").casefold()
+        body = re.sub(
+            r'(<cues\b)([^>]*)(>)',
+            lambda cues: cues.group(1) + (
+                re.sub(r'\bshade="[^"]*"', 'shade="0.55"', cues.group(2), count=1)
+                if re.search(r'\bshade=', cues.group(2), re.IGNORECASE)
+                else cues.group(2) + ' shade="0.55"'
+            ) + cues.group(3),
+            body,
+            flags=re.IGNORECASE,
+        )
+
+        def patch_cue(cue_match):
+            nonlocal patched_cues
+            body = cue_match.group(2)
+            if not re.search(r'<(?:mask|text)\b', body, re.IGNORECASE):
+                return cue_match.group(0)
+            current_label_tag = label_tag
+            if waveform_type == "scratchwave":
+                height_match = re.search(
+                    r'\bheight="([0-9]+)"', cue_match.group(1), re.IGNORECASE
+                )
+                if height_match:
+                    cue_height = int(height_match.group(1))
+                    label_y = max(0, cue_height - 14)
+                    current_label_tag = (
+                        f'<text dx="+20" dy="+{label_y}" weight="bold" size="15" color="texton" '
+                        'visibility="var_equal \'@$aicueLabels\' 1"/>'
+                    )
+            if text_pattern.search(body):
+                body = text_pattern.sub(current_label_tag, body, count=1)
+            else:
+                body = body.rstrip() + "\n    " + current_label_tag + "\n  "
+            patched_cues += 1
+            return cue_match.group(1) + body + cue_match.group(3)
+
+        body = cue_pattern.sub(patch_cue, body)
+        return match.group(1) + body + match.group(4)
+
+    updated_text = wave_pattern.sub(patch_waveform, xml_text)
+    menu_entry = (
+        '<item text="AI DJ AutoCue Cue Labels" action="toggle \'@$aicueLabels\'" '
+        'check="var_equal \'@$aicueLabels\' 1"/>'
+    )
+    if "AI DJ AutoCue Cue Labels" not in updated_text:
+        updated_text = re.sub(
+            r'(<submenu\b[^>]*\btext="Waveform Display"[^>]*>)',
+            lambda match: match.group(1) + "\n\t\t\t\t\t\t" + menu_entry,
+            updated_text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    updated_text = re.sub(
+        r'(<cues\b)([^>]*)(>)',
+        lambda cues: cues.group(1) + (
+            re.sub(r'\bshade="[^"]*"', 'shade="0.55"', cues.group(2), count=1)
+            if re.search(r'\bshade=', cues.group(2), re.IGNORECASE)
+            else cues.group(2) + ' shade="0.55"'
+        ) + cues.group(3),
+        updated_text,
+        flags=re.IGNORECASE,
+    )
+    if skin_name and patched_cues:
+        escaped_name = xml_escape(str(skin_name), {'"': "&quot;"})
+        updated_text = re.sub(
+            r'(<skin\b[^>]*>)',
+            lambda match: (
+                re.sub(r'\bname=("[^"]*"|\'[^\']*\')', f'name="{escaped_name}"', match.group(1), count=1)
+                if re.search(r'\bname=', match.group(1), re.IGNORECASE)
+                else match.group(1)[:-1] + f' name="{escaped_name}">'
+            ),
+            updated_text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    return updated_text, patched_cues
+
+
+def _vdj_skin_cue_mask_regions(xml_text):
+    regions = set()
+    cue_pattern = re.compile(r'<cue\b[^>]*>(.*?)</cue\s*>', re.IGNORECASE | re.DOTALL)
+    mask_pattern = re.compile(
+        r'<mask\b[^>]*\bx="([0-9]+)"[^>]*\by="([0-9]+)"[^>]*\bwidth="([0-9]+)"[^>]*\bheight="([0-9]+)"',
+        re.IGNORECASE,
+    )
+    for cue in cue_pattern.finditer(xml_text):
+        for mask in mask_pattern.finditer(cue.group(1)):
+            regions.add(tuple(int(value) for value in mask.groups()))
+    return regions
+
+
+def _vdj_skin_songpos_cue_sprite_regions(xml_text):
+    regions = set()
+    cues_pattern = re.compile(r'<cues\b[^>]*>(.*?)</cues\s*>', re.IGNORECASE | re.DOTALL)
+    size_pattern = re.compile(
+        r'<size\b[^>]*\bwidth="([0-9]+)"[^>]*\bheight="([0-9]+)"',
+        re.IGNORECASE,
+    )
+    sprite_pattern = re.compile(
+        r'<(?:up|down|over)\b[^>]*\bx="([0-9]+)"[^>]*\by="([0-9]+)"',
+        re.IGNORECASE,
+    )
+    for cues in cues_pattern.finditer(xml_text):
+        size = size_pattern.search(cues.group(1))
+        if not size:
+            continue
+        width, height = (int(value) for value in size.groups())
+        for sprite in sprite_pattern.finditer(cues.group(1)):
+            x, y = (int(value) for value in sprite.groups())
+            regions.add((x, y, width, height))
+    return regions
+
+
+def _patch_vdj_skin_mask_image(image_data, regions, songpos_regions=()):
+    if not regions and not songpos_regions:
+        return image_data
+    with Image.open(io.BytesIO(image_data)) as source:
+        image = source.convert("RGBA")
+        required_height = max(
+            image.height,
+            max((y + height for _x, y, _width, height in regions), default=image.height),
+        )
+        if required_height > image.height:
+            extended = Image.new("RGBA", (image.width, required_height), (0, 0, 0, 0))
+            extended.paste(image, (0, 0))
+            image = extended
+        for x, y, width, height in regions:
+            if x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > image.width or y + height > image.height:
+                continue
+            image.paste((255, 255, 255, 255), (x, y, x + width, y + height))
+            if y >= 428 and width >= 96:
+                image.paste((0, 0, 0, 0), (x, y, x + width, y + height))
+                image.paste((255, 255, 255, 255), (x, y, x + 3, y + height))
+                badge_height = min(18, height)
+                badge_y = y + max(0, height - badge_height)
+                image.paste((255, 255, 255, 255), (x + 12, badge_y, x + width, badge_y + badge_height))
+        for x, y, width, height in songpos_regions:
+            if x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > image.width or y + height > image.height:
+                continue
+            for pixel_y in range(y, y + height):
+                for pixel_x in range(x, x + width):
+                    alpha = image.getpixel((pixel_x, pixel_y))[3]
+                    image.putpixel((pixel_x, pixel_y), (255, 255, 255, alpha))
+        output = io.BytesIO()
+        image.save(output, format=source.format or "PNG")
+        return output.getvalue()
+
+
+def get_virtualdj_skins_dir():
+    if os.name == "nt":
+        local_skins = os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local")),
+            "VirtualDJ",
+            "Skins",
+        )
+        if os.path.isdir(local_skins):
+            return local_skins
+    database_path = get_db_path("")
+    if database_path:
+        vdj_home = os.path.dirname(os.path.abspath(database_path))
+        if os.path.isdir(vdj_home):
+            return os.path.join(vdj_home, "Skins")
+    if os.name == "nt":
+        return local_skins
+    return os.path.expanduser("~/Library/Application Support/VirtualDJ/Skins")
+
+
+def install_vdj_waveform_label_skin(source_path, destination_dir=None):
+    source_path = os.path.abspath(os.path.expanduser(str(source_path)))
+    source_ext = os.path.splitext(source_path)[1].lower()
+    if not os.path.isfile(source_path) or source_ext not in {".zip", ".xml"}:
+        raise ValueError("Choose a VirtualDJ skin .zip package or extracted skin .xml file")
+    destination_dir = destination_dir or get_virtualdj_skins_dir()
+    os.makedirs(destination_dir, exist_ok=True)
+    source_name = os.path.splitext(os.path.basename(source_path))[0]
+    safe_name = re.sub(r'[^A-Za-z0-9_. -]+', "-", source_name).strip(" .") or "Custom"
+    if safe_name.startswith("AI DJ AutoCue - "):
+        safe_name = safe_name[len("AI DJ AutoCue - "):]
+    generated_name = f"AI DJ AutoCue - {safe_name}"
+
+    if source_ext == ".xml":
+        with open(source_path, "rb") as source:
+            data = source.read()
+        try:
+            xml_text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("The selected skin XML is not valid UTF-8 text") from exc
+        is_default_performance = (
+            "Default Interface" in xml_text
+            and "Performance layout" in xml_text
+            and os.path.basename(os.path.dirname(source_path)).casefold() == "default"
+        )
+        updated, cue_count = enable_vdj_waveform_cue_labels(
+            xml_text,
+            None if is_default_performance else generated_name,
+            sanitize=not is_default_performance,
+        )
+        if not cue_count:
+            raise ValueError("The selected skin has no editable rhythmzone or scratchwave cue markers")
+        if not is_default_performance:
+            try:
+                ET.fromstring(updated)
+            except ET.ParseError as exc:
+                raise ValueError(f"VirtualDJ skin XML could not be validated after patching: {exc}") from exc
+        source_parent = os.path.dirname(source_path)
+        if is_default_performance:
+            backup_path = source_path + ".ai-autocue.bak"
+            if not os.path.exists(backup_path):
+                shutil.copy2(source_path, backup_path)
+            encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+            fd, temp_path = tempfile.mkstemp(prefix="ai_dj_skin_", suffix=".xml", dir=source_parent)
+            try:
+                with os.fdopen(fd, "wb") as target:
+                    target.write(updated.encode(encoding))
+                os.replace(temp_path, source_path)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            return source_path, 1, cue_count
+        os.makedirs(destination_dir, exist_ok=True)
+        target_path = os.path.join(destination_dir, f"{generated_name}.zip")
+        encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+        generated_xml = updated.encode(encoding)
+        asset_names = set()
+        for asset_match in re.finditer(
+            r'\b(?:image|preview|file)="([^"]+\.(?:png|jpg|jpeg|webp))"',
+            updated,
+            re.IGNORECASE,
+        ):
+            asset_names.add(asset_match.group(1).replace("/", os.sep))
+        fd, temp_path = tempfile.mkstemp(prefix="ai_dj_skin_", suffix=".zip", dir=destination_dir)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(temp_path, "w") as target:
+                target.writestr(f"{generated_name}.xml", generated_xml)
+                mask_regions = _vdj_skin_cue_mask_regions(updated)
+                songpos_regions = _vdj_skin_songpos_cue_sprite_regions(updated)
+                for asset_name in sorted(asset_names):
+                    asset_path = os.path.abspath(os.path.join(source_parent, asset_name))
+                    try:
+                        inside_source = os.path.commonpath((source_parent, asset_path)) == source_parent
+                    except ValueError:
+                        inside_source = False
+                    if not inside_source or not os.path.isfile(asset_path):
+                        raise ValueError(f"The selected skin references a missing image asset: {asset_name}")
+                    with open(asset_path, "rb") as source_asset:
+                        asset_data = source_asset.read()
+                    image_match = re.search(r'<skin\b[^>]*\bimage="([^"]+)"', updated, re.IGNORECASE)
+                    image_name = image_match.group(1) if image_match else ""
+                    if os.path.splitext(os.path.basename(asset_name))[0].casefold() == os.path.splitext(os.path.basename(image_name))[0].casefold():
+                        asset_data = _patch_vdj_skin_mask_image(asset_data, mask_regions, songpos_regions)
+                    target.writestr(asset_name, asset_data)
+            os.replace(temp_path, target_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        return target_path, 1, cue_count
+
+    target_path = os.path.join(destination_dir, f"{generated_name}.zip")
+    patched_xml_files = 0
+    patched_cues = 0
+
+    fd, temp_path = tempfile.mkstemp(prefix="ai_dj_skin_", suffix=".zip", dir=destination_dir)
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(source_path, "r") as source, zipfile.ZipFile(temp_path, "w") as target:
+            entries = source.infolist()
+            payloads = {entry.filename: source.read(entry.filename) for entry in entries}
+            image_mask_regions = {}
+            image_songpos_regions = {}
+            for entry in entries:
+                if entry.is_dir() or not entry.filename.lower().endswith(".xml"):
+                    continue
+                data = payloads[entry.filename]
+                try:
+                    xml_text = data.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    continue
+                updated, cue_count = enable_vdj_waveform_cue_labels(xml_text, generated_name)
+                if not cue_count:
+                    continue
+                try:
+                    ET.fromstring(updated)
+                except ET.ParseError as exc:
+                    raise ValueError(
+                        f"VirtualDJ skin XML '{entry.filename}' could not be validated after patching: {exc}"
+                    ) from exc
+                encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+                payloads[entry.filename] = updated.encode(encoding)
+                patched_xml_files += 1
+                patched_cues += cue_count
+                image_match = re.search(r'<skin\b[^>]*\bimage="([^"]+)"', updated, re.IGNORECASE)
+                if image_match:
+                    image_stem = os.path.splitext(os.path.basename(image_match.group(1)))[0].casefold()
+                    image_mask_regions.setdefault(image_stem, set()).update(
+                        _vdj_skin_cue_mask_regions(updated)
+                    )
+                    image_songpos_regions.setdefault(image_stem, set()).update(
+                        _vdj_skin_songpos_cue_sprite_regions(updated)
+                    )
+            for entry in entries:
+                data = payloads[entry.filename]
+                image_stem = os.path.splitext(os.path.basename(entry.filename))[0].casefold()
+                regions = image_mask_regions.get(image_stem, set())
+                songpos_regions = image_songpos_regions.get(image_stem, set())
+                if (regions or songpos_regions) and not entry.is_dir() and entry.filename.lower().endswith((".png", ".jpg", ".jpeg")):
+                    try:
+                        data = _patch_vdj_skin_mask_image(data, regions, songpos_regions)
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"VirtualDJ skin image '{entry.filename}' could not be patched: {exc}") from exc
+                target.writestr(entry, data)
+        if not patched_cues:
+            raise ValueError("The selected skin has no editable rhythmzone or scratchwave cue markers")
+        os.replace(temp_path, target_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    return target_path, patched_xml_files, patched_cues
+
+
 def estimate_scan_stats(total_tracks, profile):
     if profile == "turbo":
         sec_per_track = 0.8 if (COMPUTE_DEVICE in ("cuda", "mps") or IS_DIRECTML) else 2.5
@@ -6548,6 +6939,847 @@ def read_vdj_section_track(filepath):
     return None
 
 
+def _compact_sensed_pixels_per_second(sensed_pps, current_zoom, reference_zoom, overlay_zoom=1.0):
+    sensed_pps = max(0.01, float(sensed_pps or 0.01))
+    current_zoom = max(0.05, float(current_zoom or 1.0))
+    reference_zoom = max(0.05, float(reference_zoom or 1.0))
+    overlay_zoom = max(1.0, min(8.0, float(overlay_zoom or 1.0)))
+    return sensed_pps * (current_zoom / reference_zoom) * overlay_zoom
+
+
+def _dedupe_overlay_cues(cues):
+    ordered = []
+    for cue in sorted(cues or [], key=lambda cue: float(cue[0])):
+        try:
+            cue_time = float(cue[0])
+            cue_label = str(cue[1]).strip()
+            cue_color = str(cue[2]).strip().upper()
+        except (IndexError, TypeError, ValueError):
+            continue
+        if ordered:
+            prev_time, prev_label, prev_color = ordered[-1]
+            if abs(cue_time - prev_time) <= 0.35 and (
+                cue_label.casefold() == prev_label.casefold()
+                or cue_color == prev_color
+            ):
+                continue
+        ordered.append((cue_time, cue_label, cue_color))
+    return ordered
+
+
+def _vdj_visible_track_cues(track):
+    if not isinstance(track, dict):
+        return []
+    if "existing_cues" in track and isinstance(track.get("existing_cues"), list):
+        return track.get("existing_cues") or []
+    return track.get("cues", []) or []
+
+
+def _compact_label_window(
+    position,
+    duration,
+    visible_seconds=72.0,
+    rhythm_zoom=1.0,
+    center_on_playhead=False,
+):
+    duration = max(0.0, float(duration or 0.0))
+    position = max(0.0, min(duration, float(position or 0.0)))
+    rhythm_zoom = max(0.05, min(2.0, float(rhythm_zoom or 1.0)))
+    visible_seconds = max(8.0, float(visible_seconds)) / rhythm_zoom
+    visible = min(max(8.0, float(visible_seconds)), duration) if duration > 0 else visible_seconds
+    visible = max(visible, 0.001)
+    start = position - visible / 2.0 if center_on_playhead else max(
+        0.0, min(max(0.0, duration - visible), position - visible / 2.0)
+    )
+    return start, visible
+
+
+def find_virtualdj_client_rect():
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    process_ids = set()
+    try:
+        import psutil
+        process_ids = {int(process.pid) for process in psutil.process_iter(["name"]) if str(process.info.get("name", "")).casefold() == "virtualdj.exe"}
+    except (ImportError, OSError, ValueError):
+        process_ids = set()
+    enum_windows = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    process_id = wintypes.DWORD()
+    result = []
+
+    def visit(hwnd, _lparam):
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+        title_buffer = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title_buffer, 256)
+        title = title_buffer.value.casefold()
+        matched = int(process_id.value) in process_ids or "virtualdj" in title
+        if not matched or not user32.IsWindowVisible(hwnd):
+            return True
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)) or rect.right <= 0 or rect.bottom <= 0:
+            return True
+        point = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(point)):
+            return True
+        result.append((int(point.x), int(point.y), int(rect.right), int(rect.bottom)))
+        return False
+
+    callback = enum_windows(visit)
+    user32.EnumWindows(callback, 0)
+    if not result:
+        return None
+    return max(result, key=lambda rect: rect[2] * rect[3])
+
+
+def _draw_pill(canvas, x1, y1, x2, y2, fill="", outline="", width=0):
+    """Draw a pill (fully rounded rectangle) on a Tk Canvas."""
+    r = (y2 - y1) / 2.0
+    r = max(1.0, min(r, (x2 - x1) / 2.0))
+    # Center body
+    canvas.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline="")
+    # Left cap
+    canvas.create_arc(x1, y1, x1 + 2 * r, y2, start=90, extent=180, fill=fill, outline="", style="pieslice")
+    # Right cap
+    canvas.create_arc(x2 - 2 * r, y1, x2, y2, start=270, extent=180, fill=fill, outline="", style="pieslice")
+
+
+class CompactVdjCueLabels(tk.Toplevel):
+    TRANSPARENT_COLOR = "#010203"
+
+    def __init__(self, parent, cfg, deck, state_provider, on_close):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.deck = int(deck)
+        self.state_provider = state_provider
+        self.on_close = on_close
+        self.closed = False
+        self.locked = False
+        self._draw_id = None
+        self._geometry_save_id = None
+        self._drag_offset = None
+        self._resize_origin = None
+        self._last_snap_key = None
+        self._sense_status = None
+        self._last_rhythm_zoom = None
+        self._last_zoom_sense_at = 0.0
+        self._zoom_resense_id = None
+        self.title(f"AI DJ AutoCue Labels - Deck {self.deck}")
+        self.configure(bg=self.TRANSPARENT_COLOR)
+        self.attributes("-topmost", True)
+        if os.name == "nt":
+            try:
+                self.attributes("-transparentcolor", self.TRANSPARENT_COLOR)
+            except tk.TclError:
+                pass
+        self.canvas = tk.Canvas(self, bg=self.TRANSPARENT_COLOR, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.region_window = tk.Toplevel(parent)
+        self.region_window.overrideredirect(True)
+        self.region_window.configure(bg=self.TRANSPARENT_COLOR)
+        self.region_window.attributes("-topmost", True)
+        if os.name == "nt":
+            try:
+                self.region_window.attributes("-transparentcolor", self.TRANSPARENT_COLOR)
+                self.region_window.attributes("-alpha", 0.30)
+            except tk.TclError:
+                pass
+        self.region_canvas = tk.Canvas(
+            self.region_window, bg=self.TRANSPARENT_COLOR, highlightthickness=0, bd=0
+        )
+        self.region_canvas.pack(fill="both", expand=True)
+        self.region_window.geometry(self.geometry())
+        self.region_window.withdraw()
+        # Separate always-on-top badge window so the D1 button remains clickable when locked
+        self.badge_window = tk.Toplevel(parent)
+        self.badge_window.overrideredirect(True)
+        self.badge_window.configure(bg="#111827")
+        self.badge_window.attributes("-topmost", True)
+        self.badge_canvas = tk.Canvas(self.badge_window, bg="#111827", highlightthickness=0, bd=0, width=28, height=18)
+        self.badge_canvas.pack()
+        self.badge_canvas.bind("<ButtonPress-1>", lambda _e: self.after(1, self._sense_from_deck_badge))
+        self.badge_window.withdraw()
+        self.labels_enabled = True
+        # ON/OFF toggle window – bottom-left corner, always clickable even when locked
+        self.onoff_window = tk.Toplevel(parent)
+        self.onoff_window.overrideredirect(True)
+        self.onoff_window.configure(bg="#111827")
+        self.onoff_window.attributes("-topmost", True)
+        self.onoff_canvas = tk.Canvas(self.onoff_window, bg="#111827", highlightthickness=0, bd=0, width=36, height=18)
+        self.onoff_canvas.pack()
+        self.onoff_canvas.bind("<ButtonPress-1>", self._toggle_labels)
+        self.onoff_window.withdraw()
+        geometries = self.cfg.get("vdj_compact_label_geometries", {})
+        self.geometry(str(geometries.get(str(self.deck), f"640x36+100+{45 + 48 * (self.deck - 1)}")))
+        self.minsize(240, 30)
+        self.resizable(True, True)
+        self.overrideredirect(True)
+        self.canvas.bind("<ButtonPress-1>", self._begin_overlay_drag)
+        self.canvas.bind("<B1-Motion>", self._move_overlay)
+        self.canvas.bind("<ButtonRelease-1>", self._end_overlay_drag)
+        self.canvas.bind("<Motion>", self._update_overlay_cursor)
+        self.bind("<Configure>", self._queue_geometry_save)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.after(50, self.draw)
+        self.after(80, self._sync_onoff_position)
+
+    def _queue_geometry_save(self, _event=None):
+        if self.closed:
+            return
+        if self._geometry_save_id is not None:
+            try:
+                self.after_cancel(self._geometry_save_id)
+            except tk.TclError:
+                pass
+        self._geometry_save_id = self.after(300, self._save_geometry)
+        self._sync_region_geometry()
+        self._sync_onoff_position()
+
+    def _sync_region_geometry(self):
+        if self.closed or not self.region_window.winfo_exists():
+            return
+        self.region_window.geometry(self.geometry())
+        if not self.region_window.winfo_ismapped():
+            self.region_window.deiconify()
+            self.region_window.lift()
+        # Only reposition badge when locked (avoid 40ms Tk calls)
+        if self.locked:
+            self._sync_badge_position()
+
+    def _sync_badge_position(self):
+        """Reposition the badge window; only call when already locked."""
+        if self.closed or not hasattr(self, "badge_window"):
+            return
+        try:
+            if not self.badge_window.winfo_exists():
+                return
+            x = self.winfo_rootx() + 2
+            y = self.winfo_rooty() + 2
+            self.badge_window.geometry(f"28x18+{x}+{y}")
+            if not self.badge_window.winfo_ismapped():
+                self.badge_window.deiconify()
+                self._draw_badge()
+            self.badge_window.lift()
+        except tk.TclError:
+            pass
+        self._sync_onoff_position()
+
+    def _sync_onoff_position(self):
+        """Reposition and show the ON/OFF toggle window."""
+        if self.closed or not hasattr(self, "onoff_window"):
+            return
+        try:
+            if not self.onoff_window.winfo_exists():
+                return
+            x = self.winfo_rootx() + 2
+            y = self.winfo_rooty() + self.winfo_height() - 20
+            self.onoff_window.geometry(f"36x18+{x}+{y}")
+            if not self.onoff_window.winfo_ismapped():
+                self.onoff_window.deiconify()
+            self.onoff_window.lift()
+            self._draw_onoff()
+        except tk.TclError:
+            pass
+
+    def _draw_onoff(self):
+        if self.closed or not hasattr(self, "onoff_canvas"):
+            return
+        try:
+            self.onoff_canvas.delete("all")
+            label = "ON" if self.labels_enabled else "OFF"
+            color = "#39D98A" if self.labels_enabled else "#F87171"
+            self.onoff_canvas.create_rectangle(0, 0, 35, 17, fill="#111827", outline=color, width=1)
+            self.onoff_canvas.create_text(18, 9, text=label, fill=color, font=("Segoe UI", 7, "bold"))
+        except tk.TclError:
+            pass
+
+    def _toggle_labels(self, _event=None):
+        self.labels_enabled = not self.labels_enabled
+        self._draw_onoff()
+        self.draw_now()
+
+    def _draw_badge(self):
+        if self.closed or not hasattr(self, "badge_window"):
+            return
+        try:
+            if not self.badge_window.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.badge_canvas.delete("all")
+        deck_label = f"D{self.deck}"
+        self.badge_canvas.create_rectangle(0, 0, 27, 17, fill="#111827", outline="#58A6FF", width=1)
+        self.badge_canvas.create_text(13, 9, text=deck_label, fill="#E5E7EB", font=("Segoe UI", 7, "bold"))
+
+    def fit_main_waveform(self):
+        rect = find_virtualdj_client_rect()
+        if rect is None:
+            return False
+        client_x, client_y, client_width, client_height = rect
+        scale_x = client_width / 1920.0
+        scale_y = client_height / 1080.0
+        x = client_x
+        y = client_y + int(round(44 * scale_y))
+        width = max(320, int(round(1920 * scale_x)))
+        height = max(60, int(round(173 * scale_y)))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self._sync_region_geometry()
+        self._save_geometry()
+        self.draw_now()
+        return True
+
+    def calibrate_to_virtualdj_cues(self):
+        state = self.state_provider(self.deck)
+        if state is None:
+            return False, "No live VirtualDJ deck state"
+        track = state.get("track") or {}
+        cues = _dedupe_overlay_cues(_vdj_visible_track_cues(track))
+        if self.deck == 2:
+            deck_one = self.state_provider(1)
+            if deck_one is not None and track_identity(deck_one.get("filepath")) == track_identity(state.get("filepath")):
+                copied = False
+                for key in (
+                    "vdj_compact_label_time_offsets",
+                    "vdj_compact_label_zoom_refs",
+                    "vdj_compact_label_needles",
+                    "vdj_compact_label_pps",
+                ):
+                    values = self.cfg.get(key, {})
+                    if isinstance(values, dict) and "1" in values:
+                        values["2"] = copy.deepcopy(values["1"])
+                        copied = True
+                if copied:
+                    save_config(self.cfg)
+                    self.draw_now()
+                    return True, "Shared Deck 1 calibration for matching track"
+        if len(cues) < 2:
+            return False, "At least two named cue points are required"
+        # Hide all overlay windows (including badge/onoff) so they don't pollute the screenshot
+        self.withdraw()
+        self.region_window.withdraw()
+        for _win in (getattr(self, "badge_window", None), getattr(self, "onoff_window", None)):
+            if _win is not None:
+                try:
+                    if _win.winfo_exists():
+                        _win.withdraw()
+                except tk.TclError:
+                    pass
+        self.update_idletasks()
+        try:
+            x = self.winfo_rootx()
+            y = self.winfo_rooty()
+            width = self.winfo_width()
+            height = self.winfo_height()
+            image = np.asarray(ImageGrab.grab(bbox=(x, y, x + width, y + height)).convert("RGB"))
+        finally:
+            self._sync_region_geometry()
+            self.deiconify()
+            self.lift()
+            if self.locked:
+                self._sync_badge_position()
+            self._sync_onoff_position()
+        if image.ndim != 3 or image.shape[1] < 10:
+            return False, "VirtualDJ waveform capture failed"
+        # VDJ's waveform playhead is always centered
+        needle_x = width / 2.0
+        position = float(state.get("position") or 0.0)
+        bpm = float(track.get("bpm") or 0.0)
+        rhythm_zoom = max(0.05, min(2.0, float(state.get("rhythm_zoom") or 1.0)))
+        base_seconds = (64.0 * 60.0 / bpm) if 30.0 <= bpm <= 300.0 else 72.0
+        # Use zoom-neutral expected_pps for slope_ratio filter — avoids direction ambiguity
+        expected_pps = width / max(base_seconds, 0.001)
+        badge_margin = 30  # exclude leftmost badge window column
+        # Detect cue positions from the COLORED TRIANGLE MARKERS at the TOP of the waveform.
+        # VDJ draws small downward-pointing colored triangles followed by label text.
+        # We look at the top portion of the overlay where these markers appear.
+        top_rows = max(10, min(int(height * 0.35), 40))
+        marker_band = image[:top_rows, :, :]
+        rgb_image = marker_band.astype(np.int16)
+        tolerance = 22
+        candidate_sets = []
+        for cue in cues:
+            value = str(cue[2]).lstrip("#")
+            if len(value) != 6:
+                continue
+            target = np.array([int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)], dtype=np.int16)
+            distance = np.max(np.abs(rgb_image - target), axis=2)
+            # Require at least 20% of top rows to match
+            counts = np.sum(distance <= tolerance, axis=0).astype(np.float32)
+            threshold = max(2.0, top_rows * 0.20)
+            active = counts >= threshold
+            runs = []
+            in_run = False
+            run_start = None
+            for col in range(badge_margin, width):  # skip leftmost badge area
+                if active[col] and not in_run:
+                    run_start = col
+                    in_run = True
+                elif not active[col] and in_run:
+                    run_width = col - run_start
+                    if 2 <= run_width <= max(12, int(width * 0.18)):
+                        runs.append((float(run_start), float(counts[run_start:col].max())))
+                    in_run = False
+            if in_run and run_start is not None and 2 <= (width - run_start) <= max(12, int(width * 0.18)):
+                runs.append((float(run_start), float(counts[run_start:].max())))
+            if runs:
+                candidate_sets.append((float(cue[0]), runs[:12]))
+        if len(candidate_sets) < 2:
+            return False, "Could not detect colored cue triangles in the top of the waveform (position overlay over VDJ waveform and try again)"
+        residual_limit = max(4.0, width * 0.004)
+        best_fit = None
+        for first_index in range(len(candidate_sets)):
+            first_time, first_candidates = candidate_sets[first_index]
+            for second_index in range(first_index + 1, len(candidate_sets)):
+                second_time, second_candidates = candidate_sets[second_index]
+                if second_time <= first_time:
+                    continue
+                for first_x, first_strength in first_candidates:
+                    for second_x, second_strength in second_candidates:
+                        if second_x <= first_x:
+                            continue
+                        slope = (second_x - first_x) / (second_time - first_time)
+                        if not 0.05 < slope < width:
+                            continue
+                        slope_ratio = slope / max(expected_pps, 0.001)
+                        if not 0.08 <= slope_ratio <= 12.0:
+                            continue
+                        intercept = first_x - slope * first_time
+                        matched = []
+                        last_x = -1.0
+                        for cue_time, candidates in candidate_sets:
+                            predicted = slope * cue_time + intercept
+                            eligible = [item for item in candidates if item[0] > last_x + 0.5 and 0.0 <= item[0] < width]
+                            if not eligible:
+                                continue
+                            candidate = min(eligible, key=lambda item: abs(item[0] - predicted))
+                            residual = abs(candidate[0] - predicted)
+                            if residual <= residual_limit:
+                                matched.append((cue_time, candidate[0], candidate[1], residual))
+                                last_x = candidate[0]
+                        required_matches = 3 if len(candidate_sets) >= 3 else 2
+                        if len(matched) < required_matches:
+                            continue
+                        score = (
+                            len(matched),
+                            -abs(math.log(max(slope_ratio, 0.001))),
+                            -float(np.mean([item[3] for item in matched])),
+                            float(first_strength + second_strength),
+                        )
+                        if best_fit is None or score > best_fit[0]:
+                            best_fit = (score, slope, matched)
+        if best_fit is None:
+            save_config(self.cfg)
+            return False, "Cue marker colors did not form a stable aligned cue sequence"
+        _score, pixels_per_second, matched = best_fit
+        points = [(item[0], item[1]) for item in matched]
+        times = np.array([point[0] for point in points], dtype=np.float64)
+        xs = np.array([point[1] for point in points], dtype=np.float64)
+        pixels_per_second, intercept = np.polyfit(times, xs, 1)
+        pixels_per_second = float(pixels_per_second)
+        if pixels_per_second <= 0.05 or pixels_per_second > width:
+            return False, "Sensed cue spacing is invalid"
+        time_offset = (needle_x - intercept) / pixels_per_second - position
+        time_offsets = dict(self.cfg.get("vdj_compact_label_time_offsets", {}))
+        zoom_refs = dict(self.cfg.get("vdj_compact_label_zoom_refs", {}))
+        needles = dict(self.cfg.get("vdj_compact_label_needles", {}))
+        sensed_pps_values = dict(self.cfg.get("vdj_compact_label_pps", {}))
+        time_offsets[str(self.deck)] = {
+            "track": str(track.get("filepath", "")),
+            "seconds": round(float(time_offset), 6),
+        }
+        zoom_refs[str(self.deck)] = round(rhythm_zoom, 6)  # store exact zoom level at sense time
+        needles[str(self.deck)] = round(needle_x, 2)
+        sensed_pps_values[str(self.deck)] = round(pixels_per_second, 6)
+        self.cfg["vdj_compact_label_time_offsets"] = time_offsets
+        self.cfg["vdj_compact_label_zoom_refs"] = zoom_refs
+        self.cfg["vdj_compact_label_needles"] = needles
+        self.cfg["vdj_compact_label_pps"] = sensed_pps_values
+        save_config(self.cfg)
+        self.draw_now()
+        return True, f"Matched {len(points)} cues; pps={pixels_per_second:.1f}"
+
+    def _save_geometry(self):
+        self._geometry_save_id = None
+        if self.closed:
+            return
+        geometries = self.cfg.get("vdj_compact_label_geometries")
+        if not isinstance(geometries, dict):
+            geometries = {}
+            self.cfg["vdj_compact_label_geometries"] = geometries
+        geometries[str(self.deck)] = self.geometry()
+        save_config(self.cfg)
+
+    def set_locked(self, locked):
+        self.locked = bool(locked)
+        try:
+            self.wm_overrideredirect(True)
+        except tk.TclError:
+            pass
+        self.attributes("-topmost", True)
+        if self.locked:
+            self.region_window.lift()
+            self.lift()
+        self.canvas.configure(cursor="arrow" if self.locked else "fleur")
+        self._set_clickthrough(self.locked)
+        # Show or hide badge window based on lock state
+        if hasattr(self, "badge_window"):
+            try:
+                if self.locked:
+                    self._sync_badge_position()
+                else:
+                    if self.badge_window.winfo_exists() and self.badge_window.winfo_ismapped():
+                        self.badge_window.withdraw()
+                    self.lift()
+            except tk.TclError:
+                pass
+        self.draw_now()
+
+    def _begin_overlay_drag(self, event):
+        if event.x <= 26 and event.y <= 18:
+            self._drag_offset = None
+            self._resize_origin = None
+            self.canvas.configure(cursor="watch")
+            self.after(1, self._sense_from_deck_badge)
+            return
+        if self.locked:
+            return
+        if event.x >= self.winfo_width() - 18 and event.y >= self.winfo_height() - 18:
+            self._resize_origin = (self.winfo_width(), self.winfo_height(), event.x_root, event.y_root)
+            self._drag_offset = None
+        else:
+            self._drag_offset = (event.x, event.y)
+            self._resize_origin = None
+
+    def _move_overlay(self, event):
+        if self.locked:
+            return
+        if self._resize_origin is not None:
+            width, height, root_x, root_y = self._resize_origin
+            new_width = max(240, width + event.x_root - root_x)
+            new_height = max(30, height + event.y_root - root_y)
+            self.geometry(f"{new_width}x{new_height}")
+        elif self._drag_offset is not None:
+            offset_x, offset_y = self._drag_offset
+            self.geometry(f"+{event.x_root - offset_x}+{event.y_root - offset_y}")
+
+    def _end_overlay_drag(self, _event=None):
+        self._drag_offset = None
+        self._resize_origin = None
+        self._save_geometry()
+
+    def _set_clickthrough(self, enable):
+        """Make overlay pass all mouse events to whatever is underneath (Windows only)."""
+        if os.name != "nt":
+            return
+        try:
+            import ctypes as _ct
+            GWL_EXSTYLE = -20
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_LAYERED = 0x00080000
+            for win in (self, self.region_window):
+                try:
+                    hwnd = _ct.windll.user32.GetParent(win.winfo_id())
+                    if not hwnd:
+                        hwnd = win.winfo_id()
+                    style = _ct.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                    if enable:
+                        style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+                    else:
+                        style &= ~WS_EX_TRANSPARENT
+                    _ct.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _resense_after_zoom(self):
+        self._zoom_resense_id = None
+        if self.closed or not self.winfo_exists():
+            return
+        success, message = self.calibrate_to_virtualdj_cues()
+        self._sense_status = (success, message, time.monotonic() + 2.0)
+        if not success:
+            # Retry once more after a further 1200ms in case VDJ was still rendering
+            self._zoom_resense_id = self.after(1200, self._zoom_retry_sense)
+        self.draw_now()
+
+    def _zoom_retry_sense(self):
+        self._zoom_resense_id = None
+        if self.closed or not self.winfo_exists():
+            return
+        success, message = self.calibrate_to_virtualdj_cues()
+        if success:
+            self._sense_status = (success, message, time.monotonic() + 2.0)
+            self.draw_now()
+
+    def _sense_from_deck_badge(self):
+        def sense():
+            success, message = self.calibrate_to_virtualdj_cues()
+            self.canvas.configure(cursor="arrow" if self.locked else "fleur")
+            self._sense_status = (success, message, time.monotonic() + 2.2)
+            self.draw_now()
+
+        self.after(180, sense)
+
+    def _update_overlay_cursor(self, event):
+        if self.locked:
+            cursor = "arrow"
+        elif event.x >= self.winfo_width() - 18 and event.y >= self.winfo_height() - 18:
+            cursor = "size_nw_se"
+        else:
+            cursor = "fleur"
+        self.canvas.configure(cursor=cursor)
+
+    def draw_now(self):
+        if self._draw_id is not None:
+            try:
+                self.after_cancel(self._draw_id)
+            except tk.TclError:
+                pass
+        self._draw_id = None
+        self.draw()
+
+    def draw(self):
+        if self.closed:
+            return
+        self._draw_id = None
+        self.canvas.delete("all")
+        self.region_canvas.delete("all")
+        self._sync_region_geometry()
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        self.region_canvas.configure(width=width, height=height)
+        outline = "#65758B" if self.locked else "#58A6FF"
+        self.canvas.create_rectangle(0, 0, width - 1, height - 1, outline=outline, width=1, stipple="gray50")
+        if not self.locked:
+            self.canvas.create_polygon(
+                width - 14, height - 2,
+                width - 2, height - 2,
+                width - 2, height - 14,
+                fill=outline, outline="",
+            )
+        deck_label = f"D{self.deck}"
+        self.canvas.create_rectangle(
+            2, 2, 25, 15,
+            fill="#111827", outline="#58A6FF", width=2 if not self.locked else 1,
+            tags=("deck-badge",),
+        )
+        self.canvas.create_text(
+            13.5, 8.5, text=deck_label, fill="#E5E7EB",
+            font=("Segoe UI", 7, "bold"), tags=("deck-badge",),
+        )
+        if self._sense_status is not None:
+            success, message, expires_at = self._sense_status
+            if time.monotonic() < expires_at:
+                self.canvas.create_text(
+                    31, 8.5, anchor="w", text=message,
+                    fill="#39D98A" if success else "#F59E0B",
+                    font=("Segoe UI", 7, "bold"),
+                )
+            else:
+                self._sense_status = None
+        try:
+            state = self.state_provider(self.deck)
+            if not self.labels_enabled:
+                self.canvas.create_text(
+                    31, height / 2, anchor="w", text="Labels off \u2014 click OFF to restore",
+                    fill="#6B7280", font=("Segoe UI", 7, "bold"),
+                )
+            elif state is None:
+                self.canvas.create_text(
+                    31, height / 2, anchor="w", text="No VirtualDJ sync",
+                    fill="#F59E0B", font=("Segoe UI", 8, "bold"),
+                )
+            else:
+                track = state.get("track") or {}
+                cues = _dedupe_overlay_cues(_vdj_visible_track_cues(track))
+                bpm = float(track.get("bpm") or 0.0)
+                duration = float(state.get("duration") or track.get("duration") or 0.0)
+                position = float(state.get("position") or 0.0)
+                rhythm_zoom = float(state.get("rhythm_zoom") or 1.0)
+                # Always update tracked zoom so we detect every scroll step
+                prev_zoom = self._last_rhythm_zoom
+                self._last_rhythm_zoom = rhythm_zoom
+                if prev_zoom is not None and abs(rhythm_zoom - prev_zoom) >= 0.015:
+                    # Zoom changed — debounce then re-sense; stagger D1/D2 to avoid simultaneous screenshots
+                    if self._zoom_resense_id is not None:
+                        try:
+                            self.after_cancel(self._zoom_resense_id)
+                        except tk.TclError:
+                            pass
+                    resense_delay = 1200  # same settle time for both decks
+                    self._zoom_resense_id = self.after(resense_delay, self._resense_after_zoom)
+                # Time-offset correction from last successful calibration
+                time_offsets = self.cfg.get("vdj_compact_label_time_offsets", {})
+                time_entry = time_offsets.get(str(self.deck), {}) if isinstance(time_offsets, dict) else {}
+                calibration_track_match = (
+                    isinstance(time_entry, dict)
+                    and bool(time_entry.get("track", ""))
+                    and track_identity(time_entry.get("track", "")) == track_identity(track.get("filepath", ""))
+                )
+                if calibration_track_match:
+                    position += float(time_entry.get("seconds", 0.0) or 0.0)
+
+                # Sensed needle position or centre
+                needles = self.cfg.get("vdj_compact_label_needles", {})
+                needle_x = float(needles.get(str(self.deck), width / 2.0)) if isinstance(needles, dict) else width / 2.0
+                needle_x = max(0.0, min(width, needle_x))
+
+                # Pixels-per-second: raw sensed value; zoom changes trigger debounced re-sense at new level
+                sensed_pps_values = self.cfg.get("vdj_compact_label_pps", {})
+                if calibration_track_match and isinstance(sensed_pps_values, dict) and str(self.deck) in sensed_pps_values:
+                    pixels_per_second = max(0.01, float(sensed_pps_values[str(self.deck)]))
+                else:
+                    zoom_levels = self.cfg.get("vdj_zoom_levels", {})
+                    overlay_zoom = max(1.0, min(8.0, float(zoom_levels.get(str(self.deck), 1.0)))) if isinstance(zoom_levels, dict) else 1.0
+                    deck_scales = self.cfg.get("vdj_compact_label_deck_scales", {})
+                    calibration = max(0.25, min(4.0, float(
+                        deck_scales.get(str(self.deck), self.cfg.get("vdj_compact_label_scale", 1.0))
+                        if isinstance(deck_scales, dict) else self.cfg.get("vdj_compact_label_scale", 1.0)
+                    )))
+                    base_seconds = (64.0 * 60.0 / bpm) if 30.0 <= bpm <= 300.0 else 72.0
+                    pixels_per_second = width / max((base_seconds / overlay_zoom) * calibration, 0.001)
+
+                view_start = position - needle_x / pixels_per_second
+                view_end = position + (width - needle_x) / pixels_per_second
+                waveform_style = self.cfg.get("vdj_waveform_style", "Centered")
+                # Zone shading spans the full overlay height; labels are on the main canvas above
+                region_top, region_bottom = 0, height
+
+                def time_to_x(value):
+                    return max(0.0, min(float(width), needle_x + (float(value) - position) * pixels_per_second))
+
+                for index, cue in enumerate(cues):
+                    try:
+                        region_start = float(cue[0])
+                        color = str(cue[2])
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                    region_end = float(cues[index + 1][0]) if index + 1 < len(cues) else duration
+                    if region_end <= view_start or region_start >= view_end:
+                        continue
+                    start_x = time_to_x(max(region_start, view_start))
+                    end_x = time_to_x(min(region_end, view_end))
+                    self.region_canvas.create_rectangle(
+                        start_x, region_top, end_x, region_bottom,
+                        fill=color, outline="",
+                    )
+
+                grid_anchor = track.get("grid_anchor")
+                beat_marks = bool(self.cfg.get("vdj_beat_marks", True)) or waveform_style == "Beats"
+                if beat_marks and 30.0 <= bpm <= 300.0 and grid_anchor is not None:
+                    beat_seconds = 60.0 / bpm
+                    anchor = float(grid_anchor)
+                    first_beat = math.floor((view_start - anchor) / beat_seconds) - 1
+                    try:
+                        beat_weight = max(1, min(3, int(self.cfg.get("vdj_beat_line_weight", 1))))
+                    except (TypeError, ValueError):
+                        beat_weight = 1
+                    beat_index = first_beat
+                    while anchor + beat_index * beat_seconds <= view_end + beat_seconds:
+                        beat_time = anchor + beat_index * beat_seconds
+                        if beat_time >= view_start:
+                            x = time_to_x(beat_time)
+                            downbeat = beat_index % 4 == 0
+                            self.canvas.create_line(
+                                x, region_top, x, region_bottom,
+                                fill="#FFFFFF" if downbeat else "#A1A1AA",
+                                width=beat_weight + (1 if downbeat else 0),
+                                stipple="gray50" if not downbeat else "",
+                            )
+                        beat_index += 1
+
+                if 30.0 <= bpm <= 300.0 and grid_anchor is not None:
+                    try:
+                        phrase_bars = max(4, min(32, int(self.cfg.get("vdj_phrase_bars", 16))))
+                    except (TypeError, ValueError):
+                        phrase_bars = 16
+                    phrasing = track.get("phrasing_analysis")
+                    offset_bars = int(phrasing.get("offset_bars", 0)) if isinstance(phrasing, dict) else 0
+                    phrase_number = math.floor(
+                        (view_start - float(grid_anchor) - offset_bars * 4.0 * (60.0 / bpm))
+                        / (phrase_bars * 4.0 * (60.0 / bpm))
+                    ) - 1
+                    while True:
+                        phrase_time = _phrase_boundary_time(
+                            phrase_number, phrase_bars, bpm, float(grid_anchor), offset_bars
+                        )
+                        if phrase_time > view_end:
+                            break
+                        if phrase_time >= view_start:
+                            x = time_to_x(phrase_time)
+                            self.canvas.create_polygon(
+                                x, region_bottom - 7,
+                                x - 5, region_bottom,
+                                x + 5, region_bottom,
+                                fill="#F43F5E", outline="",
+                            )
+                        phrase_number += 1
+
+                playhead_x = needle_x
+                self.canvas.create_line(playhead_x, region_top, playhead_x, region_bottom, fill="#FFFFFF", width=2)
+                occupied = []
+                for cue in cues:
+                    try:
+                        cue_time, label, color = float(cue[0]), str(cue[1]), str(cue[2])
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                    if cue_time < view_start or cue_time > view_end:
+                        continue
+                    x = time_to_x(cue_time)
+                    label_width = max(40, min(116, len(label) * 7 + 14))
+                    row = 0
+                    while any(other_row == row and abs(x - other_x) < (label_width / 2 + 12) for other_x, other_row, _ in occupied):
+                        row += 1
+                    occupied.append((x, row, label_width))
+                    row_y = max(2, height - 17 - (row % 2) * 17)
+                    left = max(1, min(width - label_width - 1, x - label_width / 2.0))
+                    self.canvas.create_line(x, 2, x, height, fill=color, width=2)
+                    _draw_pill(self.canvas, left, row_y, left + label_width, row_y + 14, fill=color, outline="")
+                    self.canvas.create_text(
+                        left + label_width / 2.0, row_y + 7, text=label,
+                        fill=SectionBarOverlay._beat_mark_color(color),
+                        font=("Segoe UI", 8, "bold"),
+                    )
+        except Exception:
+            pass
+        self._draw_id = self.after(40, self.draw)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self._draw_id is not None:
+            try:
+                self.after_cancel(self._draw_id)
+            except tk.TclError:
+                pass
+        if self._geometry_save_id is not None:
+            try:
+                self.after_cancel(self._geometry_save_id)
+            except tk.TclError:
+                pass
+        if hasattr(self, "onoff_window"):
+            try:
+                if self.onoff_window.winfo_exists():
+                    self.onoff_window.destroy()
+            except tk.TclError:
+                pass
+        if hasattr(self, "badge_window"):
+            try:
+                if self.badge_window.winfo_exists():
+                    self.badge_window.destroy()
+            except tk.TclError:
+                pass
+        try:
+            if self.region_window.winfo_exists():
+                self.region_window.destroy()
+        except tk.TclError:
+            pass
+        self.destroy()
+        self.on_close(self.deck)
+
+
 class SectionBarOverlay(tk.Toplevel):
     def __init__(self, parent, tracks, on_close, cfg, deck_filter=None, on_track_loaded=None, on_files_dropped=None, on_player_export=None, on_cues_changed=None, player_mode_override=None, cue_editor_role=None, embed_container=None, external_playback_state_provider=None):
         self.embedded = embed_container is not None
@@ -6831,9 +8063,12 @@ class SectionBarOverlay(tk.Toplevel):
                 indicator = BeatBarIndicator(
                     audition_bar,
                     deck_label=f"D{deck_id}",
+                    width=178,
+                    height=36 if self.embedded else 64,
                     playback_provider=lambda target_deck=deck_id: self._beat_indicator_playback(target_deck),
                     phrase_bars=self.cfg.get("vdj_phrase_bars", 16),
                     on_phrase_bars_changed=self._set_phrase_bars,
+                    compact=False,
                 )
                 indicator.pack(side="left", padx=(6, 0))
                 self.beat_bar_indicators[deck_id] = indicator
@@ -6849,9 +8084,12 @@ class SectionBarOverlay(tk.Toplevel):
             self.player_transport_btn.pack(side="left", padx=(8, 0))
             indicator = BeatBarIndicator(
                 audition_bar,
+                width=178,
+                height=36 if self.embedded else 64,
                 playback_provider=lambda: self._beat_indicator_playback(1),
                 phrase_bars=self.cfg.get("vdj_phrase_bars", 16),
                 on_phrase_bars_changed=self._set_phrase_bars,
+                compact=False,
             )
             indicator.pack(side="left", padx=(6, 0))
             self.beat_bar_indicators[1] = indicator
@@ -6874,7 +8112,7 @@ class SectionBarOverlay(tk.Toplevel):
                 textvariable=self.player_audio_output_device_var,
                 values=[self.player_audio_output_device_var.get()],
                 state="readonly",
-                width=20,
+                width=14 if self.embedded else 20,
                 postcommand=self.refresh_player_audio_output_devices,
             )
             self.player_audio_output_combo.pack(side="left", padx=(0, 6))
@@ -6886,7 +8124,7 @@ class SectionBarOverlay(tk.Toplevel):
                 audio_transport,
                 variable=self.player_volume_var,
                 command=self.set_local_player_volume,
-                width=104,
+                width=80 if self.embedded else 104,
                 height=18,
             ).pack(side="left", padx=(0, 3))
             PillReadout(
@@ -6904,10 +8142,11 @@ class SectionBarOverlay(tk.Toplevel):
             textvariable=self.audition_compare_var,
             text_color=THEME["muted"],
             font=("Segoe UI", 10),
-            width=520,
+            width=260 if self.embedded else 520,
         )
         audition_compare_pill.pack(side="right")
-        make_toolbar_responsive(audition_bar)
+        if not self.embedded:
+            make_toolbar_responsive(audition_bar)
 
         initial_canvas_bg = "#000000" if cfg.get("vdj_readability_mode", "Standard") == "DJ Booth" else THEME["body"]
         self.canvas = tk.Canvas(self, bg=initial_canvas_bg, highlightthickness=0, cursor="crosshair", takefocus=True)
@@ -7617,6 +8856,8 @@ class SectionBarOverlay(tk.Toplevel):
         metadata = {}
         play_cache = {}
         last_status_at = 0.0
+        rhythm_zoom = 1.0
+        last_zoom_at = 0.0
         while generation == self.vdj_poll_generation and not self.vdj_sync_stop.is_set():
             cycle_started = time.monotonic()
             try:
@@ -7624,6 +8865,13 @@ class SectionBarOverlay(tk.Toplevel):
                 loaded_changes = []
                 track_changed = False
                 play_changed = False
+                if cycle_started - last_zoom_at >= 0.2:
+                    queried_zoom = self._vdj_query_number(
+                        self._vdj_query(port, token, "setting 'rhythmZoom'")
+                    )
+                    if queried_zoom is not None and 0.05 <= queried_zoom <= 2.0:
+                        rhythm_zoom = queried_zoom
+                    last_zoom_at = cycle_started
                 for deck in deck_numbers:
                     now = time.monotonic()
                     meta = metadata.get(deck)
@@ -7774,6 +9022,7 @@ class SectionBarOverlay(tk.Toplevel):
                         "playing": playing,
                         "sampled_at": sampled_at,
                         "track": track,
+                        "rhythm_zoom": rhythm_zoom,
                         "error": "",
                     }
                     previous[deck] = state
@@ -15772,6 +17021,24 @@ class AutoCueApp:
         self.overlay_bearer_var = tk.StringVar(value=str(self.cfg.get("vdj_bearer", "")))
         ttk.Entry(os1, textvariable=self.overlay_bearer_var, show="*", width=13).pack(side="left")
         ttk.Button(os1, text="Apply", command=self.save_overlay_connection_settings).pack(side="left", padx=(6, 0))
+        os1_actions = ttk.Frame(overlay_panel.content, style="Card.TFrame")
+        os1_actions.pack(fill="x", pady=(3, 1))
+        ttk.Label(os1_actions, text="Main Waveform Overlay", style="Section.TLabel").pack(side="left", padx=(0, 12))
+        ttk.Button(os1_actions, text="Compact Cue Labels D1/D2", command=self.toggle_compact_vdj_cue_labels).pack(side="left")
+        ttk.Label(os1_actions, text="Scale:").pack(side="left", padx=(8, 3))
+        self.compact_label_scale_var = tk.StringVar(
+            value=f"{max(0.25, min(4.0, float(self.cfg.get('vdj_compact_label_scale', 1.0)))):.2f}"
+        )
+        compact_scale_entry = ttk.Entry(os1_actions, textvariable=self.compact_label_scale_var, width=5)
+        compact_scale_entry.pack(side="left")
+        compact_scale_entry.bind("<Return>", self.save_compact_label_scale)
+        compact_scale_entry.bind("<FocusOut>", self.save_compact_label_scale)
+        Tooltip(compact_scale_entry, "Calibration multiplier for the compact waveform. Adjust until VirtualDJ's cue boundaries line up; live rhythmZoom changes then remain proportional.")
+        ttk.Button(os1_actions, text="Auto-fit Main Waveform", command=self.fit_compact_vdj_cue_labels).pack(side="left", padx=(4, 0))
+        ttk.Button(os1_actions, text="CueSense", command=self.sense_compact_vdj_cue_labels).pack(side="left", padx=(4, 0))
+        ttk.Button(os1_actions, text="Lock Labels", command=self.lock_compact_vdj_cue_labels).pack(side="left", padx=(4, 0))
+        self.compact_vdj_cue_labels = {}
+        ttk.Button(os1_actions, text="Install VDJ Cue Label Skin", command=self.install_vdj_cue_label_skin).pack(side="left", padx=(8, 0))
 
         os2 = ttk.Frame(overlay_panel.content, style="Card.TFrame")
         os2.pack(fill="x", pady=(8, 2))
@@ -16426,10 +17693,10 @@ class AutoCueApp:
         log_body.columnconfigure(0, weight=1)
         set_data_issue_callback(self._handle_data_issue)
         self.overlay_sync_container = os1
-        self.overlay_display_containers = (os2, os3, player_row)
+        self.overlay_display_containers = (os1_actions, os2, os3, player_row)
         for toolbar in (
             workflow_row, watch_header, hf_row_2,
-            overlay_row, os1, os2, os3,
+            overlay_row, os2, os3,
             training_pick, results_toolbar, diagnostics_toolbar,
             destination_row, stem_format_row, stem_actions, log_header,
         ):
@@ -18523,6 +19790,126 @@ class AutoCueApp:
             self.overlay_zoom_deck_var.set(str(self.deck_filter) if getattr(self, "deck_filter", None) in range(1, deck_count + 1) else "1")
             self.load_overlay_zoom()
 
+    def _compact_vdj_state(self, deck):
+        live_matches = []
+        fallback_matches = []
+        for _key, overlay in self._active_section_overlays():
+            sync_var = getattr(overlay, "vdj_sync_var", None)
+            is_live = not getattr(overlay, "player_mode", False) and bool(
+                sync_var.get() if sync_var is not None else False
+            )
+            for state in overlay.vdj_states:
+                if int(state.get("deck", 0)) != int(deck):
+                    continue
+                (live_matches if is_live else fallback_matches).append(state)
+        return (live_matches or fallback_matches or [None])[0]
+
+    def toggle_compact_vdj_cue_labels(self):
+        if self.compact_vdj_cue_labels:
+            for overlay in list(self.compact_vdj_cue_labels.values()):
+                overlay.close()
+            return
+        self._ensure_cue_editor_players()
+        for deck in (1, 2):
+            self.compact_vdj_cue_labels[deck] = CompactVdjCueLabels(
+                self.root,
+                self.cfg,
+                deck,
+                self._compact_vdj_state,
+                self._compact_vdj_cue_labels_closed,
+            )
+            state = self._compact_vdj_state(deck)
+            filepath = state.get("filepath", "") if state else ""
+            if filepath:
+                self.root.after(
+                    450,
+                    lambda d=deck, path=filepath:
+                    self._auto_align_compact_cue_overlay(d, path, 0),
+                )
+        self.log("Opened compact cue labels; auto-aligning loaded Deck 1 and Deck 2 tracks.")
+
+    def _compact_vdj_cue_labels_closed(self, deck):
+        self.compact_vdj_cue_labels.pop(int(deck), None)
+
+    def save_compact_label_scale(self, _event=None):
+        try:
+            scale = max(0.25, min(4.0, float(self.compact_label_scale_var.get())))
+        except (TypeError, ValueError):
+            scale = float(self.cfg.get("vdj_compact_label_scale", 1.0))
+        self.compact_label_scale_var.set(f"{scale:.2f}")
+        self.cfg["vdj_compact_label_scale"] = scale
+        for deck in self.compact_vdj_cue_labels:
+            self.cfg.get("vdj_compact_label_pps", {}).pop(str(deck), None)
+            self.cfg.get("vdj_compact_label_zoom_refs", {}).pop(str(deck), None)
+            self.cfg.get("vdj_compact_label_needles", {}).pop(str(deck), None)
+            self.cfg.get("vdj_compact_label_time_offsets", {}).pop(str(deck), None)
+            self.cfg.get("vdj_compact_label_cue_pixels", {}).pop(str(deck), None)
+        save_config(self.cfg)
+        for overlay in self.compact_vdj_cue_labels.values():
+            overlay.draw_now()
+
+    def fit_compact_vdj_cue_labels(self):
+        if not self.compact_vdj_cue_labels:
+            self.toggle_compact_vdj_cue_labels()
+        failures = [
+            deck for deck, overlay in self.compact_vdj_cue_labels.items()
+            if not overlay.fit_main_waveform()
+        ]
+        if failures:
+            self.log("Could not find the VirtualDJ window for auto-fit")
+        else:
+            self.log("Compact cue overlays aligned to the VirtualDJ main waveform")
+
+    def sense_compact_vdj_cue_labels(self):
+        if not self.compact_vdj_cue_labels:
+            self.toggle_compact_vdj_cue_labels()
+        messages = []
+        for deck, overlay in self.compact_vdj_cue_labels.items():
+            success, message = overlay.calibrate_to_virtualdj_cues()
+            messages.append(f"D{deck}: {message}")
+            if success:
+                self.compact_label_scale_var.set(f"{float(message.split('scale ', 1)[1].split(',', 1)[0]):.2f}")
+        self.log("; ".join(messages))
+
+    def lock_compact_vdj_cue_labels(self):
+        if not self.compact_vdj_cue_labels:
+            self.toggle_compact_vdj_cue_labels()
+            return
+        overlays = list(self.compact_vdj_cue_labels.values())
+        lock = not all(overlay.locked for overlay in overlays)
+        for overlay in overlays:
+            overlay.set_locked(lock)
+        self.log("Compact cue labels locked" if lock else "Compact cue labels unlocked for positioning")
+
+    def install_vdj_cue_label_skin(self):
+        initial_dir = get_virtualdj_skins_dir()
+        source_path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Choose the VirtualDJ skin XML or ZIP to enable cue labels",
+            initialdir=initial_dir if os.path.isdir(initial_dir) else os.path.expanduser("~"),
+            filetypes=[
+                ("VirtualDJ skin", "*.xml *.zip"),
+                ("Extracted VirtualDJ skin", "*.xml"),
+                ("VirtualDJ skin package", "*.zip"),
+            ],
+        )
+        if not source_path:
+            return
+        try:
+            target_path, xml_count, cue_count = install_vdj_waveform_label_skin(source_path)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            messagebox.showerror("VirtualDJ Cue Label Skin", str(exc), parent=self.root)
+            return
+        self.cfg["vdj_waveform_label_skin"] = target_path
+        save_config(self.cfg)
+        message = (
+            f"Created {os.path.basename(target_path)}\n\n"
+            f"Updated {cue_count} cue marker definition(s) across {xml_count} XML file(s). "
+            "Reopen VirtualDJ's Interface settings, select the AI DJ AutoCue skin, and set cueDisplay to name."
+        )
+        self.log(f"Installed VirtualDJ cue-label skin: {target_path}")
+        messagebox.showinfo("VirtualDJ Cue Label Skin", message, parent=self.root)
+
     def save_overlay_connection_settings(self):
         try:
             port = max(1, min(65535, int(self.overlay_port_var.get().strip() or 80)))
@@ -19620,7 +21007,42 @@ class AutoCueApp:
         state["track"] = track
         overlay._queue_cue_sync(deck, track, clear=clear, defer=False)
 
+    def _auto_align_compact_cue_overlay(self, deck, filepath, attempt=0):
+        overlay = self.compact_vdj_cue_labels.get(int(deck))
+        if overlay is None or not overlay.winfo_exists():
+            return
+        state = self._compact_vdj_state(int(deck))
+        if state is None:
+            return
+        current = os.path.normcase(os.path.abspath(str(state.get("filepath", "") or "")))
+        expected = os.path.normcase(os.path.abspath(str(filepath or "")))
+        if current != expected:
+            return
+        def sense():
+            if not overlay.winfo_exists():
+                return
+            latest = self._compact_vdj_state(int(deck))
+            if latest is None or track_identity(latest.get("filepath")) != track_identity(filepath):
+                return
+            success, message = overlay.calibrate_to_virtualdj_cues()
+            if success:
+                self.log(f"D{deck} cue overlay auto-aligned: {message}")
+                return
+            if attempt < 2:
+                self.root.after(
+                    700,
+                    lambda: self._auto_align_compact_cue_overlay(int(deck), filepath, attempt + 1),
+                )
+
+        overlay.after(180, sense)
+
     def handle_vdj_track_loaded(self, deck, filepath, loaded_track=None):
+        if deck in (1, 2) and getattr(self, "compact_vdj_cue_labels", {}):
+            self.root.after(
+                450,
+                lambda d=int(deck), path=filepath:
+                self._auto_align_compact_cue_overlay(d, path, 0),
+            )
         if self.transition_live_var.get() and loaded_track is not None and deck in (1, 2):
             side = "a" if deck == 1 else "b"
             self.transition_tracks[side] = dict(loaded_track)
@@ -19657,7 +21079,7 @@ class AutoCueApp:
                         )
             return
         existing_cues = loaded_cues if source_has_cues else []
-        if existing_cues and not overwrite_existing and len(existing_cues) >= 12:
+        if existing_cues and not overwrite_existing:
             return
         if not source_has_cues:
             for _overlay_deck, overlay in self._active_section_overlays():

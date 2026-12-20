@@ -445,6 +445,133 @@ class AutoCueCoreFixtureTests(unittest.TestCase):
         self.assertEqual(phase, (17, 1))
         self.assertEqual(app._phrase_position(phase[0]), (2, 1))
 
+    def test_compact_labels_prefer_live_virtualdj_deck_state(self):
+        instance = object.__new__(app.AutoCueApp)
+        local_state = {"deck": 1, "source": "standalone"}
+        live_state = {"deck": 1, "source": "virtualdj"}
+        local = types.SimpleNamespace(player_mode=True, vdj_sync_var=FakeVar(False), vdj_states=[local_state])
+        live = types.SimpleNamespace(player_mode=False, vdj_sync_var=FakeVar(True), vdj_states=[live_state])
+        instance._active_section_overlays = lambda: [("standalone", local), ("live", live)]
+        self.assertIs(instance._compact_vdj_state(1), live_state)
+        self.assertIsNone(instance._compact_vdj_state(2))
+
+    def test_compact_sensed_zoom_preserves_pixels_per_second_ratio(self):
+        self.assertAlmostEqual(app._compact_sensed_pixels_per_second(10.0, 0.5, 0.5), 10.0)
+        self.assertAlmostEqual(app._compact_sensed_pixels_per_second(10.0, 1.0, 0.5), 20.0)
+        self.assertAlmostEqual(app._compact_sensed_pixels_per_second(10.0, 0.25, 0.5), 5.0)
+        self.assertAlmostEqual(app._compact_sensed_pixels_per_second(10.0, 0.25, 0.5, 2.0), 10.0)
+
+    def test_compact_label_window_centers_on_playhead_and_virtualdj_zoom(self):
+        self.assertEqual(app._compact_label_window(45.0, 180.0, 60.0), (15.0, 60.0))
+        self.assertEqual(app._compact_label_window(0.0, 180.0, 60.0), (0.0, 60.0))
+        self.assertEqual(app._compact_label_window(180.0, 180.0, 60.0), (120.0, 60.0))
+        self.assertEqual(app._compact_label_window(5.0, 20.0, 90.0), (0.0, 20.0))
+        self.assertEqual(app._compact_label_window(45.0, 180.0, 60.0, 0.5), (0.0, 120.0))
+        self.assertEqual(
+            app._compact_label_window(0.0, 180.0, 60.0, center_on_playhead=True),
+            (-30.0, 60.0),
+        )
+        self.assertEqual(
+            app._compact_label_window(180.0, 180.0, 60.0, center_on_playhead=True),
+            (150.0, 60.0),
+        )
+
+    def test_vdj_skin_patch_enables_native_cue_colors_in_waveform_defines(self):
+        xml = '''<skin name="Example">
+  <rhythmzone><cue y="0" height="100"><mask x="1" y="2" width="3" height="4"/></cue></rhythmzone>
+  <scratchwave><cue y="0" height="20"><mask x="5" y="6" width="7" height="8"/><text fontsize="9" color="deckcolor"/></cue></scratchwave>
+  <define class="wav_SCRATCH_HOR" orientation="horizontal"><cue y="0" height="18"><mask x="0" y="220" width="18" height="18"/><text fontsize="15" color="col_wave_high"/></cue></define>
+  <submenu text="Waveform Display"><item text="Beats"/></submenu>
+  <songpos><cues colored="yes" shade="0.1" shadesize="2"><size width="9" height="20"/></cues></songpos>
+</skin>'''
+        updated, count = app.enable_vdj_waveform_cue_labels(xml, "AI DJ AutoCue - Example")
+        self.assertEqual(count, 3)
+        self.assertEqual(updated.count('size="15"'), 3)
+        self.assertEqual(updated.count('weight="bold"'), 3)
+        self.assertIn('dy="+12"', updated)
+        self.assertIn('dy="+6"', updated)
+        self.assertIn('visibility="var_equal \'@$aicueLabels\' 1"', updated)
+        self.assertIn('text="AI DJ AutoCue Cue Labels"', updated)
+        self.assertNotIn('color="deckcolor"', updated)
+        self.assertNotIn('color="col_wave_high"', updated)
+        self.assertIn('<skin name="AI DJ AutoCue - Example">', updated)
+        self.assertIn('<songpos><cues colored="yes" shade="0.55" shadesize="2">', updated)
+
+    def test_vdj_skin_directory_prefers_existing_local_appdata_skins(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_skins = os.path.join(temp_dir, "VirtualDJ", "Skins")
+            os.makedirs(os.path.join(local_skins, "Default"))
+            with mock.patch.dict(app.os.environ, {"LOCALAPPDATA": temp_dir}), \
+                    mock.patch.object(app, "get_db_path", return_value=r"D:\VirtualDJ\database.xml"):
+                self.assertEqual(app.get_virtualdj_skins_dir(), local_skins)
+
+    def test_vdj_skin_directory_follows_detected_database_home_without_local_skins(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            vdj_home = os.path.join(temp_dir, "VirtualDJ")
+            os.makedirs(vdj_home)
+            database = os.path.join(vdj_home, "database.xml")
+            with mock.patch.dict(app.os.environ, {"LOCALAPPDATA": os.path.join(temp_dir, "MissingLocal")}), \
+                    mock.patch.object(app, "get_db_path", return_value=database):
+                self.assertEqual(app.get_virtualdj_skins_dir(), os.path.join(vdj_home, "Skins"))
+
+    def test_vdj_skin_installer_patches_zip_mask_image_without_changing_source(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = os.path.join(temp_dir, "Performance.zip")
+            output_dir = os.path.join(temp_dir, "Skins")
+            skin_xml = b'''<skin image="Performance"><define class="wav_SCRATCH_HOR"><cue><mask x="1" y="1" width="2" height="2"/><text color="fixed"/></cue></define><define class="wav_Progress_Hor"><cues><size width="1" height="1"/><up x="4" y="4"/></cues></define></skin>'''
+            image = app.Image.new("RGBA", (5, 5), (0, 140, 225, 255))
+            image.putpixel((4, 4), (0, 140, 225, 84))
+            image_bytes = app.io.BytesIO()
+            image.save(image_bytes, format="PNG")
+            original_image = image_bytes.getvalue()
+            with app.zipfile.ZipFile(source_path, "w") as archive:
+                archive.writestr("Performance.xml", skin_xml)
+                archive.writestr("Performance.png", original_image)
+                archive.writestr("asset.bin", b"asset-data")
+            target, xml_count, cue_count = app.install_vdj_waveform_label_skin(source_path, output_dir)
+            self.assertEqual((xml_count, cue_count), (1, 1))
+            self.assertTrue(os.path.isfile(target))
+            with app.zipfile.ZipFile(source_path, "r") as original:
+                self.assertEqual(original.read("Performance.xml"), skin_xml)
+                self.assertEqual(original.read("Performance.png"), original_image)
+            with app.zipfile.ZipFile(target, "r") as installed:
+                installed_xml = installed.read("Performance.xml").decode("utf-8")
+                self.assertNotIn('color="fixed"', installed_xml)
+                patched_image = app.Image.open(app.io.BytesIO(installed.read("Performance.png"))).convert("RGBA")
+                self.assertEqual(patched_image.getpixel((1, 1)), (255, 255, 255, 255))
+                self.assertEqual(patched_image.getpixel((4, 4)), (255, 255, 255, 84))
+                self.assertEqual(patched_image.getpixel((0, 0)), (0, 140, 225, 255))
+                self.assertEqual(installed.read("asset.bin"), b"asset-data")
+
+    def test_vdj_skin_installer_patches_extracted_xml_without_changing_source(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = os.path.join(temp_dir, "Performance.xml")
+            output_dir = os.path.join(temp_dir, "Installed")
+            original = (
+                '<skin name="Performance" comment="Default Interface • Performance layout" image="Performance.png">'
+                '<group condition="x 1 && y 2"><lists text="one" text="two"/>'
+                '<scratchwave><cue height="84"><mask x="0" y="0" width="1" height="1"/></cue>'
+                '</scratchwave></group></skin>'
+            )
+            image = app.Image.new("RGBA", (192, 100), (0, 0, 0, 0))
+            image.save(os.path.join(temp_dir, "Performance.png"))
+            with open(source_path, "w", encoding="utf-8") as source:
+                source.write(original)
+            target, xml_count, cue_count = app.install_vdj_waveform_label_skin(source_path, output_dir)
+            self.assertEqual((xml_count, cue_count), (1, 1))
+            self.assertTrue(target.endswith(".zip"))
+            with open(source_path, "r", encoding="utf-8") as source:
+                self.assertEqual(source.read(), original)
+            with app.zipfile.ZipFile(target, "r") as installed:
+                xml_name = next(name for name in installed.namelist() if name.endswith(".xml"))
+                patched = installed.read(xml_name).decode("utf-8")
+            self.assertIn('<skin name="AI DJ AutoCue - Performance"', patched)
+            self.assertIn('size="15"', patched)
+            self.assertIn('x="0" y="0" width="1" height="1"', patched)
+            self.assertIn('dy="+70"', patched)
+            self.assertIn('color="texton"', patched)
+            self.assertIn("Performance.png", installed.namelist())
+
     def test_inject_xml_replaces_only_cues_and_preserves_other_poi(self):
         xml = '''<VirtualDJ_Database Version="2026">\n  <Song FilePath="\\Music\\mix.mp3">\n    <Tags Title="Mix" />\n    <Scan Bpm="0.500000" Phase="0.0" />\n    <Poi Type="beatgrid" Pos="0.0" />\n    <Poi Name="Old" Pos="4.0" Num="1" Color="4278190080" Type="cue" />\n  </Song>\n</VirtualDJ_Database>'''
         updated, count = app.inject_xml(xml, r"\Music\mix.mp3", [(1.25, "Intro", "#00FF66"), (8.5, "Drop", "#FF3300")])
